@@ -47,20 +47,24 @@ func TestMediaStats_StartCountIgnoresStatusChanges(t *testing.T) {
 	assert.Equal(t, int64(2), single.StartCount, "FetchSingleMediaStats")
 }
 
-// Bug 32: the row above the list shows the media of the newest start event.
-// started_at only has whole seconds, so two quick starts tie on it; the start
-// event id still tells them apart.
-func TestGetLastStartedMediaID(t *testing.T) {
+// Bug 36 (replaces the Bug 32 GetLastStartedMediaID): the row above the list
+// pages through the distinct media of the newest start events, newest first.
+// started_at only has whole seconds, so quick starts tie on it; the start event
+// id still orders them. A start of a media that is not in the media table
+// (SQLite does not enforce the foreign key) is skipped.
+func TestListRecentlyStartedMediaIDs(t *testing.T) {
 	d := openTestDB(t)
 	require.NoError(t, db.SyncScanResults(d, []scanner.VideoFile{
 		{Filename: "First.mkv", FolderRelativePath: "Films", SizeBytes: 1_000_000_000},
 		{Filename: "Second.mkv", FolderRelativePath: "Films", SizeBytes: 2_000_000_000},
+		{Filename: "Third.mkv", FolderRelativePath: "Films", SizeBytes: 3_000_000_000},
 	}, nil))
 	ctx := context.Background()
 	q := db.New(d)
 
-	_, err := q.GetLastStartedMediaID(ctx)
-	assert.ErrorIs(t, err, sql.ErrNoRows, "nothing started yet")
+	got, err := q.ListRecentlyStartedMediaIDs(ctx, 50)
+	require.NoError(t, err)
+	assert.Empty(t, got, "nothing started yet")
 
 	ids := map[string]int64{}
 	media, err := q.ListOnDiskMedia(ctx)
@@ -68,17 +72,27 @@ func TestGetLastStartedMediaID(t *testing.T) {
 	for _, m := range media {
 		ids[m.Filename] = m.ID
 	}
-	require.Len(t, ids, 2)
+	require.Len(t, ids, 3)
 
-	// Second.mkv first, then First.mkv in the same second: the answer must be
-	// the later start, not the higher media id.
+	// Every start falls in the same second, so only the start event id can order
+	// them: Second, First, Third, then Second again — its newest start counts, so
+	// it comes first and only once. Neither the media id (Third, Second, First)
+	// nor the first start (Third, First, Second) gives that order.
 	const sameSecond = "2026-11-03 20:15:00"
-	for _, name := range []string{"Second.mkv", "First.mkv"} {
+	for _, name := range []string{"Second.mkv", "First.mkv", "Third.mkv", "Second.mkv"} {
 		_, err = d.Exec("INSERT INTO start_events (media_id, started_at) VALUES (?, ?)", ids[name], sameSecond)
 		require.NoError(t, err)
 	}
-
-	got, err := q.GetLastStartedMediaID(ctx)
+	// The newest start of all belongs to a media that does not exist.
+	_, err = d.Exec("INSERT INTO start_events (media_id, started_at) VALUES (999999, ?)", sameSecond)
 	require.NoError(t, err)
-	assert.Equal(t, ids["First.mkv"], got, "the newest start event wins a tie on started_at")
+
+	got, err = q.ListRecentlyStartedMediaIDs(ctx, 50)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{ids["Second.mkv"], ids["Third.mkv"], ids["First.mkv"]}, got,
+		"distinct media, newest start first by start event id, the missing media skipped")
+
+	got, err = q.ListRecentlyStartedMediaIDs(ctx, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{ids["Second.mkv"], ids["Third.mkv"]}, got, "the limit keeps the newest ones")
 }

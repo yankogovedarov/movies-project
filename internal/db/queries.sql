@@ -26,8 +26,13 @@ FROM media WHERE id = ?;
 -- name: InsertStartEvent :exec
 INSERT INTO start_events (media_id) VALUES (?);
 
--- name: GetLastStartedMediaID :one
-SELECT media_id FROM start_events ORDER BY id DESC LIMIT 1;
+-- name: ListRecentlyStartedMediaIDs :many
+SELECT se.media_id
+FROM start_events se
+JOIN media m ON m.id = se.media_id
+GROUP BY se.media_id
+ORDER BY MAX(se.id) DESC
+LIMIT ?;
 
 -- name: UpdateMediaStatus :exec
 UPDATE media SET current_status = ? WHERE id = ?;

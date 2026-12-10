@@ -5,12 +5,46 @@ import (
 	"net/url"
 	"strconv"
 	"time"
+
+	"github.com/yankogovedarov/movie-tracker/internal/db"
 )
 
 // LastStartedID is the id of the row above the list with the most recently
 // started media (Bug 32). The template renders it and the handlers compare the
 // HX-Target header with it, so the value lives in one place.
 const LastStartedID = "last-started"
+
+// LastStarted is what the row above the list shows (Bug 36): a media and its
+// place in the history of the recently started ones. Pos 0 is the newest start
+// and Count the number of media in the history. Pos -1 means the media is not
+// in the history (it moved on, e.g. in another tab): the row has no label then,
+// and › leads to the newest start.
+type LastStarted struct {
+	Media db.MediaWithStats
+	Pos   int
+	Count int
+}
+
+// lastStartedOOBIfShown returns the hx-swap-oob value that swaps the row above
+// the list only while it shows the media with id (Bug 36). htmx splits the
+// value at the first ":" into the swap style and a selector; when no element
+// matches, querySelectorAll is empty and htmx swaps nothing, without an error.
+// The quotes are required: a CSS value that starts with a digit is no valid
+// identifier.
+func lastStartedOOBIfShown(id int64) string {
+	return "outerHTML:#" + LastStartedID + "[data-media-id='" + strconv.FormatInt(id, 10) + "']"
+}
+
+// lastStartedPageURL returns the address of the row above the list for the
+// media at pos in the history.
+func lastStartedPageURL(pos int) string {
+	return "/last-started?pos=" + strconv.Itoa(pos)
+}
+
+// pagerLabel returns the pager's "N/M" label, counted from 1.
+func pagerLabel(v *LastStarted) string {
+	return strconv.Itoa(v.Pos+1) + "/" + strconv.Itoa(v.Count)
+}
 
 func formatDate(t time.Time) string {
 	return t.Format("02.01.2006")

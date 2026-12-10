@@ -412,6 +412,198 @@ def test_last_started_row_is_larger(page: Page):
 
 
 # ---------------------------------------------------------------------------
+# Прелистване на последните 50 пуснати филма + брой филми (Бъг 36)
+# ---------------------------------------------------------------------------
+
+# The pager ‹ N/M › is the last cell of the row above the list: ‹ goes to a more
+# recently started film, › to an earlier one.
+NEWER = "td.pager button[title='По-късно пуснат']"
+OLDER = "td.pager button[title='По-рано пуснат']"
+PAGER_POS = "td.pager span.pager-pos"
+LIKE = "td.actions button.icon-btn[title='За DnD']"
+ACTIVE = re.compile(r"\bfilter-active\b")
+
+
+def _start_two_films(page: Page) -> tuple[str, str]:
+    """Starts two films of the list through the API, the older one first, and
+    reloads: the row above the list is then on the newer one (1/N) and › leads
+    to the older one (2/N). Returns their media ids (older, newer).
+
+    Films already in „Старт" are taken, so no „Нова" media moves to „Старт" in
+    the shared dev database, and only films with 👍 and 👎 lowered: the tests
+    raise 👍, which would clear a raised 👎 (Bug 33), and put back only 👍.
+    """
+    rows = page.locator("#media-list tbody tr").evaluate_all(
+        "rows => rows.map(r => [r.id.replace('media-', ''),"
+        " r.querySelector('td.status').textContent.trim(),"
+        " !!r.querySelector(\"td.actions button.filter-active[title='За DnD'],"
+        " td.actions button.filter-active[title='За изтриване']\")])"
+    )
+    films = [row_id for row_id, status, raised in rows if status == "Старт" and not raised]
+    if len(films) < 2:
+        pytest.skip("Fewer than two started films with 👍 and 👎 lowered in the list")
+    older, newer = films[0], films[1]
+    for media_id in (older, newer):
+        response = page.request.post(f"{BASE_URL}/media/{media_id}/start")
+        assert response.ok, f"starting media {media_id} failed: {response.status}"
+    page.reload()
+    expect(page.locator(LAST_STARTED)).to_have_attribute("data-media-id", newer)
+    return older, newer
+
+
+def _second_label(page: Page) -> str:
+    """The pager label of the film before the newest one, "2/N"."""
+    pos = page.locator(LAST_STARTED).locator(PAGER_POS)
+    expect(pos).to_have_text(re.compile(r"^1/\d+$"))
+    return "2/" + pos.inner_text().split("/")[1]
+
+
+def test_last_started_pager_pages_through_recent(page: Page):
+    # Bug 36: › in the row above the list shows the film started before (2/N)
+    # and ‹ brings the newer one back (1/N), without a reload.
+    page.goto(BASE_URL)
+    if not _has_media(page):
+        pytest.skip("No media available")
+    older, newer = _start_two_films(page)
+    last = page.locator(LAST_STARTED)
+    pos = last.locator(PAGER_POS)
+    second = _second_label(page)
+    first = "1/" + second.split("/")[1]
+    expect(last.locator(NEWER)).to_be_disabled()
+
+    page.evaluate("window.__noReload = 1")
+    last.locator(OLDER).click()
+    expect(last).to_have_attribute("data-media-id", older)
+    expect(pos).to_have_text(second)
+    # The name now starts the older film: the row's functions follow the paging.
+    expect(last.locator("td.filename form")).to_have_attribute("hx-post", f"/media/{older}/start")
+    expect(last.locator(NEWER)).to_be_enabled()
+
+    last.locator(NEWER).click()
+    expect(last).to_have_attribute("data-media-id", newer)
+    expect(pos).to_have_text(first)
+    assert page.evaluate("window.__noReload") == 1, (
+        "paging reloaded the page instead of swapping the row in place"
+    )
+
+
+def test_last_started_pager_actions_apply_to_browsed_film(page: Page):
+    # Bug 36: the functions of the row above the list apply to the film it shows.
+    # On 2/N, 👍 there raises that film's flag — in the row and in its list row —
+    # and the row stays on the same film at 2/N.
+    page.goto(BASE_URL)
+    if not _has_media(page):
+        pytest.skip("No media available")
+    older, _ = _start_two_films(page)
+    last = page.locator(LAST_STARTED)
+    pos = last.locator(PAGER_POS)
+    second = _second_label(page)
+
+    try:
+        page.evaluate("window.__noReload = 1")
+        last.locator(OLDER).click()
+        expect(last).to_have_attribute("data-media-id", older)
+        expect(pos).to_have_text(second)
+
+        last.locator(LIKE).click()
+        expect(last.locator(LIKE)).to_have_class(ACTIVE)
+        expect(page.locator(f"#media-list tr#media-{older}").locator(LIKE)).to_have_class(ACTIVE)
+        expect(last).to_have_attribute("data-media-id", older)
+        expect(pos).to_have_text(second)
+        assert page.evaluate("window.__noReload") == 1, (
+            "clicking 👍 reloaded the page instead of swapping the rows in place"
+        )
+    finally:
+        # Put back also when the test fails half-way: the server and its dev
+        # database are shared by the whole e2e session and by later runs.
+        page.request.post(f"{BASE_URL}/media/{older}/for-dnd", form={"value": "0"})
+
+
+def test_table_flag_keeps_browsed_film(page: Page):
+    # Bug 36: a flag from the list swaps the row above the list only while that
+    # row shows the same film (a conditional out-of-band swap). With the row
+    # paged to film Y (2/N), 👍 on another film X in the list leaves it on Y; 👍
+    # on Y in the list shows in the row above the list as well.
+    page.goto(BASE_URL)
+    if not _has_media(page):
+        pytest.skip("No media available")
+    browsed, other = _start_two_films(page)
+    last = page.locator(LAST_STARTED)
+    pos = last.locator(PAGER_POS)
+    second = _second_label(page)
+
+    try:
+        page.evaluate("window.__noReload = 1")
+        last.locator(OLDER).click()
+        expect(last).to_have_attribute("data-media-id", browsed)
+
+        other_like = page.locator(f"#media-list tr#media-{other}").locator(LIKE)
+        other_like.click()
+        expect(other_like).to_have_class(ACTIVE)
+        # The response carried X's row above the list as well. htmx handles the
+        # out-of-band part before the list row, so had it matched, Y would be
+        # gone by now.
+        expect(last).to_have_attribute("data-media-id", browsed)
+        expect(pos).to_have_text(second)
+        expect(last.locator(LIKE)).not_to_have_class(ACTIVE)
+
+        browsed_like = page.locator(f"#media-list tr#media-{browsed}").locator(LIKE)
+        browsed_like.click()
+        expect(browsed_like).to_have_class(ACTIVE)
+        expect(last.locator(LIKE)).to_have_class(ACTIVE)
+        expect(last).to_have_attribute("data-media-id", browsed)
+        expect(pos).to_have_text(second)
+        assert page.evaluate("window.__noReload") == 1, (
+            "clicking 👍 reloaded the page instead of swapping the rows in place"
+        )
+    finally:
+        # Both are put back also when the test fails half-way (shared dev data).
+        for media_id in (other, browsed):
+            page.request.post(f"{BASE_URL}/media/{media_id}/for-dnd", form={"value": "0"})
+
+
+def _narrowing_search(rows: list[list[str]]) -> tuple[str, int]:
+    """A search text taken from the rows' own names that leaves some rows but not
+    all, and the number it leaves. The live search matches the name and the
+    folder and ignores case; three ASCII letters keep Go's and Python's
+    lowercasing alike. A text nothing matches is the fallback."""
+    for name, _ in rows:
+        for match in re.finditer(r"(?=([A-Za-z]{3}))", name):
+            q = match.group(1).lower()
+            n = sum(1 for other, folder in rows if q in other.lower() or q in folder.lower())
+            if 0 < n < len(rows):
+                return q, n
+    return "zzz-няма-такъв-филм", 0
+
+
+def test_media_count_follows_live_search(page: Page):
+    # Bug 36: „Филми: N" under the row above the list is the number of rows in
+    # the list. It sits inside #media-list, so the live search brings it along,
+    # without a reload.
+    page.goto(BASE_URL)
+    count = page.locator("#media-list .media-count")
+    rows = page.locator("#media-list tbody tr")
+    total = rows.count()
+    expect(count).to_have_text(f"Филми: {total}")
+    if total == 0:
+        pytest.skip("No media available: the count was checked, the live search was not")
+
+    names = rows.evaluate_all(
+        "rows => rows.map(r => [r.querySelector('button.filename-link').textContent.trim(),"
+        " r.querySelector('a.folder-link').getAttribute('title')])"
+    )
+    q, expected = _narrowing_search(names)
+
+    page.evaluate("window.__noReload = 1")
+    page.locator("input[type=search][name=q]").press_sequentially(q)
+    expect(rows).to_have_count(expected)
+    expect(count).to_have_text(f"Филми: {expected}")
+    assert page.evaluate("window.__noReload") == 1, (
+        "the live search reloaded the page instead of swapping #media-list"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Сканиране
 # ---------------------------------------------------------------------------
 

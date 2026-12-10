@@ -52,6 +52,7 @@ func newRouter(t *testing.T, d *sql.DB) *gin.Engine {
 	r.POST("/media/:id/for-dnd", h.SetForDnd)
 	r.POST("/media/:id/for-deletion", h.SetForDeletion)
 	r.POST("/media/:id/wrong-subs", h.SetWrongSubs)
+	r.GET("/last-started", h.LastStartedPage)
 	r.POST("/scan", h.Scan)
 	return r
 }
@@ -1512,6 +1513,10 @@ func TestRandomNew_HTMX_BothRowsOOB_NoFlash(t *testing.T) {
 		assert.Equal(t, "OobMovie.mkv", strings.TrimSpace(row.Find("td.filename button.filename-link").Text()), rowID)
 		assert.Contains(t, row.Find(".start-info").Text(), "Стартирана 1 пъти", rowID)
 		assert.Equal(t, "Старт", strings.TrimSpace(row.Find("td.status").Text()), rowID)
+		if rowID == "last-started" {
+			// Bug 36: a start makes the film the newest of the history.
+			assertPager(t, row, 0, 1)
+		}
 	})
 	assert.ElementsMatch(t, []string{fmt.Sprintf("media-%d", id), "last-started"}, ids,
 		"expected exactly the media's list row and the row above the list")
@@ -1710,7 +1715,8 @@ func TestIndex_WrongSubsFilter_CombinesWithOthers(t *testing.T) {
 
 // The three flags share one handler: value=1 raises the flag, value=0 clears
 // it; with HTMX the updated row comes back first (the row above the list
-// follows out of band, Bug 32), with the button highlighted; a bad id is a 404.
+// follows out of band, Bug 32, only while it shows this media, Bug 36), with
+// the button highlighted; a bad id is a 404.
 func TestSetFlag_TogglesAndReturnsRow(t *testing.T) {
 	for _, tc := range []struct{ route, column, title string }{
 		{"for-dnd", "for_dnd", "За DnD"},
@@ -1747,8 +1753,13 @@ func TestSetFlag_TogglesAndReturnsRow(t *testing.T) {
 			assert.True(t, strings.HasPrefix(strings.TrimSpace(body), fmt.Sprintf(`<tr id="media-%d"`, id)),
 				"the HTMX response must be the media's row, got %.80q", body)
 			assert.NotContains(t, body, "<html", "HTMX response must be the row only")
-			assert.Contains(t, body, `<tr id="last-started" hidden hx-swap-oob="true"></tr>`,
-				"with nothing ever started the row above the list comes back as the empty hidden placeholder")
+			// Bug 36: the row above the list comes back with the conditional
+			// selector. With nothing ever started that row is the empty hidden
+			// placeholder, which has no data-media-id, so htmx swaps nothing.
+			last := rowParts(t, body).Filter("#last-started")
+			require.Equal(t, 1, last.Length(), "expected the row above the list out of band")
+			assert.Equal(t, fmt.Sprintf("outerHTML:#last-started[data-media-id='%d']", id), last.AttrOr("hx-swap-oob", ""),
+				"a flag swaps the row above the list only while it shows this media")
 			assert.Equal(t, int64(1), flagValue(t, d, tc.column, id))
 			// The HTML parser drops a bare <tr> outside a table, hence the wrapper.
 			class := parseBody(t, "<table>"+body+"</table>").
@@ -1913,7 +1924,10 @@ func postMediaAction(t *testing.T, d *sql.DB, id int64, route, form, hxTarget st
 
 // From a list row (htmx sends HX-Target: media-N; no header keeps the old
 // default) the list row comes first and replaces the row the form sits in; the
-// row above the list follows out of band, re-read with the fresh data.
+// row above the list follows out of band with the fresh data. Bug 36: a start
+// always moves that row to the started media, a status or a flag only while it
+// shows this media — the conditional selector (compared parsed: templ escapes
+// the quotes), so a row paged to another media stays where it is.
 func TestMediaActions_FromTable_LastStartedIsOOB(t *testing.T) {
 	for _, action := range mediaActions {
 		for _, header := range []string{"", "media-N"} {
@@ -1939,9 +1953,15 @@ func TestMediaActions_FromTable_LastStartedIsOOB(t *testing.T) {
 
 				last := parts.Filter("#last-started")
 				require.Equal(t, 1, last.Length())
-				assert.Equal(t, "true", last.AttrOr("hx-swap-oob", ""), "the row above the list is swapped out of band")
+				wantOOB := fmt.Sprintf("outerHTML:#last-started[data-media-id='%d']", id)
+				if action.route == "start" {
+					wantOOB = "true"
+				}
+				assert.Equal(t, wantOOB, last.AttrOr("hx-swap-oob", ""), "the row above the list is swapped out of band")
+				assert.Equal(t, strconv.FormatInt(id, 10), last.AttrOr("data-media-id", ""))
 				assert.Equal(t, "Movie.mkv", strings.TrimSpace(last.Find("td.filename button.filename-link").Text()))
 				action.check(t, last)
+				assertPager(t, last, 0, 1)
 			})
 		}
 	}
@@ -1959,7 +1979,8 @@ func TestMediaActions_FromLastStartedRow_IsPrimary(t *testing.T) {
 
 			body := postMediaAction(t, d, id, action.route, action.form, "last-started")
 
-			assert.True(t, strings.HasPrefix(strings.TrimSpace(body), `<tr id="last-started">`),
+			// Bug 36: the row names its media in data-media-id.
+			assert.True(t, strings.HasPrefix(strings.TrimSpace(body), fmt.Sprintf(`<tr id="last-started" data-media-id="%d">`, id)),
 				"the row above the list must come first and not out of band, got %.80q", body)
 			parts := rowParts(t, body)
 			require.Equal(t, 2, parts.Length(), "expected the row above the list and the list row")
@@ -1978,10 +1999,11 @@ func TestMediaActions_FromLastStartedRow_IsPrimary(t *testing.T) {
 	}
 }
 
-// When the last start cannot be read back (forced here with a start event of a
-// media that does not exist), an action from the row above the list must not
-// hide that row: it keeps the media the user just clicked.
-func TestMediaActions_FromLastStartedRow_KeepsRowWhenLastUnreadable(t *testing.T) {
+// A start event of a media that does not exist (SQLite does not enforce the
+// foreign key) is skipped by the history (Bug 36), so it can no longer leave the
+// row above the list without a media: an action from that row keeps the media
+// the user clicked, as the only one of the history, and the page shows it too.
+func TestMediaActions_FromLastStartedRow_SkipsStartOfMissingMedia(t *testing.T) {
 	d := openTestDB(t)
 	id := seedOne(t, d)
 	startViaRoute(t, d, id)
@@ -1990,7 +2012,7 @@ func TestMediaActions_FromLastStartedRow_KeepsRowWhenLastUnreadable(t *testing.T
 
 	body := postMediaAction(t, d, id, "for-dnd", "value=1", "last-started")
 
-	assert.True(t, strings.HasPrefix(strings.TrimSpace(body), `<tr id="last-started">`),
+	assert.True(t, strings.HasPrefix(strings.TrimSpace(body), fmt.Sprintf(`<tr id="last-started" data-media-id="%d">`, id)),
 		"the row above the list must stay the main swap and visible, got %.80q", body)
 	last := rowParts(t, body).Filter("#last-started")
 	require.Equal(t, 1, last.Length())
@@ -1998,10 +2020,19 @@ func TestMediaActions_FromLastStartedRow_KeepsRowWhenLastUnreadable(t *testing.T
 	assert.False(t, hidden, "the clicked row must not disappear")
 	assert.Equal(t, "Movie.mkv", strings.TrimSpace(last.Find("td.filename button.filename-link").Text()))
 	flagRaisedIn("За DnD")(t, last)
+	assertPager(t, last, 0, 1)
+
+	rendered := getPage(t, d, "/").Find("table.last-started tr#last-started")
+	require.Equal(t, 1, rendered.Length())
+	assert.Equal(t, "Movie.mkv", strings.TrimSpace(rendered.Find("td.filename button.filename-link").Text()),
+		"the page skips the missing media's start as well")
+	assertPager(t, rendered, 0, 1)
 }
 
-// Starting another media from the list moves the row above the list to it; a
-// flag raised on a media that is not the last started leaves that row as it is.
+// Starting another media from the list moves the row above the list to it
+// (unconditionally); a flag raised on a media that is not the one shown sends
+// that media's row with the conditional selector (Bug 36), which the browser
+// ignores while the row shows the last started one.
 func TestMediaActions_FromTable_LastStartedFollowsNewestStart(t *testing.T) {
 	d := openTestDB(t)
 	seedMedia(t, d, []scanner.VideoFile{
@@ -2011,15 +2042,23 @@ func TestMediaActions_FromTable_LastStartedFollowsNewestStart(t *testing.T) {
 	oldID, newID := mediaIDByName(t, d, "Old.mkv"), mediaIDByName(t, d, "New.mkv")
 	startViaRoute(t, d, oldID)
 
-	lastName := func(body string) string {
-		return strings.TrimSpace(rowParts(t, body).Filter("#last-started").Find("td.filename button.filename-link").Text())
+	lastRow := func(body string) *goquery.Selection {
+		last := rowParts(t, body).Filter("#last-started")
+		require.Equal(t, 1, last.Length(), "expected the row above the list out of band")
+		return last
 	}
 
-	body := postMediaAction(t, d, newID, "for-dnd", "value=1", fmt.Sprintf("media-%d", newID))
-	assert.Equal(t, "Old.mkv", lastName(body), "a flag does not change which media was started last")
+	last := lastRow(postMediaAction(t, d, newID, "for-dnd", "value=1", fmt.Sprintf("media-%d", newID)))
+	assert.Equal(t, fmt.Sprintf("outerHTML:#last-started[data-media-id='%d']", newID), last.AttrOr("hx-swap-oob", ""),
+		"a flag swaps the row above the list only while it shows the flagged media, so Old.mkv stays")
+	assert.Equal(t, "New.mkv", strings.TrimSpace(last.Find("td.filename button.filename-link").Text()))
+	// New.mkv was never started: it is not in the history of the one start.
+	assertPager(t, last, -1, 1)
 
-	body = postMediaAction(t, d, newID, "start", "", fmt.Sprintf("media-%d", newID))
-	assert.Equal(t, "New.mkv", lastName(body), "the newest start moves the row above the list")
+	last = lastRow(postMediaAction(t, d, newID, "start", "", fmt.Sprintf("media-%d", newID)))
+	assert.Equal(t, "true", last.AttrOr("hx-swap-oob", ""), "the newest start moves the row above the list")
+	assert.Equal(t, "New.mkv", strings.TrimSpace(last.Find("td.filename button.filename-link").Text()))
+	assertPager(t, last, 0, 2)
 }
 
 // ---------------------------------------------------------------------------
@@ -2109,6 +2148,9 @@ func TestSetFlag_LikeAndDislikeExclude(t *testing.T) {
 				require.Equal(t, 1, last.Length(), "expected the row above the list")
 				_, oob := last.Attr("hx-swap-oob")
 				assert.False(t, oob, "the row above the list is the main swap")
+				// Bug 36: the row keeps the media the flag was clicked on.
+				assert.Equal(t, strconv.FormatInt(id, 10), last.AttrOr("data-media-id", ""),
+					"the row above the list must keep the clicked media")
 
 				listRow := parts.Filter(fmt.Sprintf("#media-%d", id))
 				require.Equal(t, 1, listRow.Length(), "expected the list row")
@@ -2291,4 +2333,338 @@ func TestIndex_LikeAndDislikeFiltersExclude(t *testing.T) {
 			assert.Equal(t, tc.wantDel, del, "the remembered 👎 filter must be repaired")
 		})
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Bug 36: прелистване на последните 50 пуснати филма
+// ---------------------------------------------------------------------------
+
+// seedStartedABC seeds three media and starts them in the order A, B, C, so the
+// history of the row above the list is C (pos 0), B (pos 1), A (pos 2).
+func seedStartedABC(t *testing.T, d *sql.DB) (a, b, c int64) {
+	t.Helper()
+	seedMedia(t, d, []scanner.VideoFile{
+		{Filename: "A.mkv", FolderRelativePath: "Films", SizeBytes: 1_000_000_000},
+		{Filename: "B.mkv", FolderRelativePath: "Films", SizeBytes: 2_000_000_000},
+		{Filename: "C.mkv", FolderRelativePath: "Films", SizeBytes: 3_000_000_000},
+	})
+	a, b, c = mediaIDByName(t, d, "A.mkv"), mediaIDByName(t, d, "B.mkv"), mediaIDByName(t, d, "C.mkv")
+	for _, id := range []int64{a, b, c} {
+		startViaRoute(t, d, id)
+	}
+	return a, b, c
+}
+
+// getLastStarted sends GET /last-started with query ("" for none); with htmx it
+// does so the way the pager's arrows do.
+func getLastStarted(t *testing.T, d *sql.DB, query string, htmx bool) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/last-started"+query, nil)
+	if htmx {
+		req.Header.Set("HX-Request", "true")
+		req.Header.Set("HX-Target", "last-started")
+	}
+	newRouter(t, d).ServeHTTP(w, req)
+	return w
+}
+
+// pagedRow returns the row above the list from a /last-started response: its
+// only part, swapped as the main target and not out of band.
+func pagedRow(t *testing.T, w *httptest.ResponseRecorder) *goquery.Selection {
+	t.Helper()
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Header().Get("Content-Type"), "text/html")
+	parts := rowParts(t, w.Body.String())
+	require.Equal(t, 1, parts.Length(), "expected only the row above the list, got %.200q", w.Body.String())
+	row := parts.First()
+	require.Equal(t, "last-started", row.AttrOr("id", ""))
+	_, oob := row.Attr("hx-swap-oob")
+	assert.False(t, oob, "the paged row is the main swap, not out of band")
+	return row
+}
+
+// assertPager checks the pager ‹ N/M › of the row above the list for the media
+// at pos of the count recently started ones (pos -1: not among them). It is the
+// last cell, outside td.actions; at either end its arrow is disabled and has no
+// hx-get.
+func assertPager(t *testing.T, row *goquery.Selection, pos, count int) {
+	t.Helper()
+	require.True(t, row.Children().Last().Is("td.pager"), "the pager must be the last cell of the row")
+	assert.Equal(t, 5, row.Find("td.actions button.icon-btn").Length(), "td.actions keeps only ○ ▶ 👍 👎 ⚠")
+	pager := row.Find("td.pager")
+	label := pager.Find("span.pager-pos")
+	if pos >= 0 {
+		assert.Equal(t, fmt.Sprintf("%d/%d", pos+1, count), strings.TrimSpace(label.Text()), "the pager label")
+	} else {
+		assert.Equal(t, 0, label.Length(), "a media outside the history has no label")
+	}
+	for _, arrow := range []struct {
+		title, icon string
+		to          int
+		enabled     bool
+	}{
+		{"По-късно пуснат", "‹", pos - 1, pos > 0},
+		{"По-рано пуснат", "›", pos + 1, pos+1 < count},
+	} {
+		btn := pager.Find(fmt.Sprintf("button.icon-btn[title='%s']", arrow.title))
+		require.Equal(t, 1, btn.Length(), "expected the %s arrow", arrow.icon)
+		assert.Equal(t, arrow.icon, strings.TrimSpace(btn.Text()))
+		assert.Equal(t, "button", btn.AttrOr("type", ""), "%s must not submit a form", arrow.icon)
+		assert.Equal(t, 0, btn.Find("span.flag-icon").Length(), "%s is no flag", arrow.icon)
+		_, disabled := btn.Attr("disabled")
+		hxGet, hasGet := btn.Attr("hx-get")
+		if !arrow.enabled {
+			assert.True(t, disabled, "%s must be disabled at the end of the history", arrow.icon)
+			assert.False(t, hasGet, "a disabled %s has no hx-get", arrow.icon)
+			continue
+		}
+		assert.False(t, disabled, "%s must be enabled", arrow.icon)
+		assert.Equal(t, fmt.Sprintf("/last-started?pos=%d", arrow.to), hxGet, "%s pages to pos %d", arrow.icon, arrow.to)
+		assert.Equal(t, "closest tr", btn.AttrOr("hx-target", ""))
+		assert.Equal(t, "outerHTML", btn.AttrOr("hx-swap", ""))
+	}
+}
+
+// GET /last-started?pos=N answers the row above the list for the media at
+// position N of the history, newest first. Every function of the row — the
+// name, the folder and ○ ▶ 👍 👎 ⚠ — belongs to the media it shows.
+func TestLastStartedPage_PagesThroughRecent(t *testing.T) {
+	d := openTestDB(t)
+	a, b, c := seedStartedABC(t, d)
+
+	for pos, want := range []struct {
+		name string
+		id   int64
+	}{{"C.mkv", c}, {"B.mkv", b}, {"A.mkv", a}} {
+		t.Run(want.name, func(t *testing.T) {
+			row := pagedRow(t, getLastStarted(t, d, fmt.Sprintf("?pos=%d", pos), true))
+
+			assert.Equal(t, strconv.FormatInt(want.id, 10), row.AttrOr("data-media-id", ""), "the row names its media")
+			assert.Equal(t, want.name, strings.TrimSpace(row.Find("td.filename button.filename-link").Text()))
+			media := fmt.Sprintf("/media/%d/", want.id)
+			assert.Equal(t, media+"start", row.Find("td.filename form").AttrOr("hx-post", ""), "the name starts the shown media")
+			assert.Equal(t, media+"open-folder", row.Find("td.folder a.folder-link").AttrOr("hx-get", ""), "the folder of the shown media")
+			forms := row.Find("td.actions form")
+			require.Equal(t, 5, forms.Length(), "expected the ○ ▶ 👍 👎 ⚠ forms")
+			forms.Each(func(_ int, f *goquery.Selection) {
+				assert.True(t, strings.HasPrefix(f.AttrOr("hx-post", ""), media), "%s must act on the shown media", f.AttrOr("hx-post", ""))
+			})
+			assertPager(t, row, pos, 3)
+		})
+	}
+}
+
+// A pos outside the history goes to the nearest end; an invalid or missing one
+// is 0, the newest start.
+func TestLastStartedPage_ClampsPos(t *testing.T) {
+	d := openTestDB(t)
+	a, _, c := seedStartedABC(t, d)
+
+	for _, tc := range []struct {
+		query string
+		id    int64
+		pos   int
+	}{
+		{"?pos=-1", c, 0},
+		{"?pos=99", a, 2},
+		{"?pos=abc", c, 0},
+		{"", c, 0},
+	} {
+		t.Run(cmp.Or(tc.query, "no pos"), func(t *testing.T) {
+			row := pagedRow(t, getLastStarted(t, d, tc.query, true))
+			assert.Equal(t, strconv.FormatInt(tc.id, 10), row.AttrOr("data-media-id", ""))
+			assertPager(t, row, tc.pos, 3)
+		})
+	}
+}
+
+// With nothing started there is no media to page to, so the pager answers 204
+// No Content without a body: htmx swaps nothing on 204, and the row stays as it
+// is. A failed history read answers the same (see
+// TestLastStarted_HistoryUnreadable_KeepsRows), so a database problem never
+// hides a shown row.
+func TestLastStartedPage_NothingStarted(t *testing.T) {
+	d := openTestDB(t)
+	seedOne(t, d)
+
+	w := getLastStarted(t, d, "?pos=0", true)
+
+	assert.Equal(t, http.StatusNoContent, w.Code, "nothing to page to")
+	assert.Empty(t, w.Body.String(), "a 204 answer has no body")
+}
+
+// Without htmx (a typed address or a bookmark) the pager leads to the list.
+func TestLastStartedPage_WithoutHTMX_Redirects(t *testing.T) {
+	d := openTestDB(t)
+	seedStartedABC(t, d)
+
+	w := getLastStarted(t, d, "?pos=1", false)
+
+	assert.Equal(t, http.StatusSeeOther, w.Code)
+	assert.Equal(t, "/", w.Header().Get("Location"))
+}
+
+// The history holds the 50 distinct media with the newest starts. 52 media are
+// started once each (straight into start_events, which is fast) and one of them
+// again: it moves to the front without taking a second place, so the two
+// oldest fall out.
+func TestLastStarted_KeepsFiftyDistinctNewestFirst(t *testing.T) {
+	d := openTestDB(t)
+	files := make([]scanner.VideoFile, 52)
+	for i := range files {
+		files[i] = scanner.VideoFile{Filename: fmt.Sprintf("Film%02d.mkv", i+1), FolderRelativePath: "Films", SizeBytes: int64(i+1) * 1_000_000}
+	}
+	seedMedia(t, d, files)
+	ids := make([]int64, len(files))
+	for i, f := range files {
+		ids[i] = mediaIDByName(t, d, f.Filename)
+	}
+
+	// Film01 is started first and Film52 last, then Film10 again.
+	tx, err := d.Begin()
+	require.NoError(t, err)
+	for _, id := range append(slices.Clone(ids), ids[9]) {
+		_, err := tx.Exec("INSERT INTO start_events (media_id) VALUES (?)", id)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tx.Commit())
+
+	// Newest first: Film10, Film52 … Film11, Film09 … Film03.
+	want := []int64{ids[9]}
+	for i := len(ids) - 1; i >= 0 && len(want) < 50; i-- {
+		if i != 9 {
+			want = append(want, ids[i])
+		}
+	}
+	require.Len(t, want, 50)
+
+	var got []int64
+	for pos := range 50 {
+		row := pagedRow(t, getLastStarted(t, d, fmt.Sprintf("?pos=%d", pos), true))
+		id, err := strconv.ParseInt(row.AttrOr("data-media-id", ""), 10, 64)
+		require.NoError(t, err, "pos %d: the row must name its media", pos)
+		got = append(got, id)
+		assert.Equal(t, fmt.Sprintf("%d/50", pos+1), strings.TrimSpace(row.Find("td.pager span.pager-pos").Text()), "pos %d", pos)
+	}
+	assert.Equal(t, want, got, "the 50 distinct media with the newest starts, newest first")
+
+	oldest := pagedRow(t, getLastStarted(t, d, "?pos=49", true))
+	assert.Equal(t, "Film03.mkv", strings.TrimSpace(oldest.Find("td.filename button.filename-link").Text()),
+		"pos 49 is the 50th newest")
+	assertPager(t, oldest, 49, 50)
+
+	clamped := pagedRow(t, getLastStarted(t, d, "?pos=50", true))
+	assert.Equal(t, strconv.FormatInt(ids[2], 10), clamped.AttrOr("data-media-id", ""), "pos 50 goes back to pos 49")
+	assertPager(t, clamped, 49, 50)
+
+	top := getPage(t, d, "/").Find("table.last-started tr#last-started")
+	assert.Equal(t, strconv.FormatInt(ids[9], 10), top.AttrOr("data-media-id", ""), "the page starts at the newest start")
+	assertPager(t, top, 0, 50)
+}
+
+// The functions of the row above the list apply to the media it shows. Paged
+// to A (3/3), a status or a flag from that row changes A, and the row stays on
+// A at 3/3 instead of going back to the newest start; A's list row follows out
+// of band.
+func TestMediaActions_FromLastStartedRow_KeepsBrowsedMedia(t *testing.T) {
+	for _, action := range mediaActions {
+		if action.route == "start" {
+			continue // see TestMediaActions_FromLastStartedRow_StartMovesToNewest
+		}
+		t.Run(action.route, func(t *testing.T) {
+			d := openTestDB(t)
+			a, _, _ := seedStartedABC(t, d)
+
+			parts := rowParts(t, postMediaAction(t, d, a, action.route, action.form, "last-started"))
+			require.Equal(t, 2, parts.Length(), "expected the row above the list and the list row")
+
+			last := parts.First()
+			require.Equal(t, "last-started", last.AttrOr("id", ""), "the row above the list comes first")
+			_, oob := last.Attr("hx-swap-oob")
+			assert.False(t, oob, "the row above the list is the main swap")
+			assert.Equal(t, strconv.FormatInt(a, 10), last.AttrOr("data-media-id", ""), "the row stays on the browsed media")
+			assert.Equal(t, "A.mkv", strings.TrimSpace(last.Find("td.filename button.filename-link").Text()))
+			action.check(t, last)
+			assertPager(t, last, 2, 3)
+
+			row := parts.Filter(fmt.Sprintf("#media-%d", a))
+			require.Equal(t, 1, row.Length(), "expected A's list row")
+			assert.Equal(t, "true", row.AttrOr("hx-swap-oob", ""), "the list row is swapped out of band")
+			action.check(t, row)
+		})
+	}
+}
+
+// Starting the shown media from the row above the list (a click on its name)
+// makes it the newest start, so the row shows it at 1/3.
+func TestMediaActions_FromLastStartedRow_StartMovesToNewest(t *testing.T) {
+	d := openTestDB(t)
+	a, _, _ := seedStartedABC(t, d)
+
+	parts := rowParts(t, postMediaAction(t, d, a, "start", "", "last-started"))
+	require.Equal(t, 2, parts.Length(), "expected the row above the list and the list row")
+
+	last := parts.First()
+	require.Equal(t, "last-started", last.AttrOr("id", ""), "the row above the list comes first")
+	_, oob := last.Attr("hx-swap-oob")
+	assert.False(t, oob, "the row above the list is the main swap")
+	assert.Equal(t, strconv.FormatInt(a, 10), last.AttrOr("data-media-id", ""))
+	assert.Contains(t, last.Find(".start-info").Text(), "Стартирана 2 пъти")
+	assertPager(t, last, 0, 3)
+
+	row := parts.Filter(fmt.Sprintf("#media-%d", a))
+	require.Equal(t, 1, row.Length(), "expected A's list row")
+	assert.Equal(t, "true", row.AttrOr("hx-swap-oob", ""), "the list row is swapped out of band")
+}
+
+// A database problem never breaks the page or hides the row above the list
+// (the rule since Bug 32, kept by Bug 36). With the history unreadable — the
+// start_events table renamed away — the page still renders, with the empty
+// hidden row; an action from the row above the list keeps the clicked media
+// there, without a place in the history (no label, both arrows disabled); the
+// same action from the list still answers with the list row first; and the
+// pager answers 204, on which htmx leaves the shown row as it is.
+func TestLastStarted_HistoryUnreadable_KeepsRows(t *testing.T) {
+	d := openTestDB(t)
+	id := seedOne(t, d)
+	startViaRoute(t, d, id)
+	_, err := d.Exec("ALTER TABLE start_events RENAME TO start_events_gone")
+	require.NoError(t, err)
+
+	t.Run("page", func(t *testing.T) {
+		row := getPage(t, d, "/").Find("table.last-started tr#last-started")
+		require.Equal(t, 1, row.Length(), "expected the row above the list")
+		_, hidden := row.Attr("hidden")
+		assert.True(t, hidden, "without a history the row is the empty hidden one")
+		assert.Equal(t, 0, row.Find("td").Length())
+	})
+
+	t.Run("from the row above the list", func(t *testing.T) {
+		parts := rowParts(t, postMediaAction(t, d, id, "for-dnd", "value=1", "last-started"))
+		require.Equal(t, 2, parts.Length(), "expected the row above the list and the list row")
+		last := parts.First()
+		require.Equal(t, "last-started", last.AttrOr("id", ""), "the row above the list comes first")
+		_, hidden := last.Attr("hidden")
+		assert.False(t, hidden, "the clicked row must not disappear")
+		assert.Equal(t, strconv.FormatInt(id, 10), last.AttrOr("data-media-id", ""), "the row keeps the clicked media")
+		flagRaisedIn("За DnD")(t, last)
+		assertPager(t, last, -1, 0)
+	})
+
+	t.Run("from the list", func(t *testing.T) {
+		rowID := fmt.Sprintf("media-%d", id)
+		parts := rowParts(t, postMediaAction(t, d, id, "for-dnd", "value=1", rowID))
+		row := parts.First()
+		require.Equal(t, rowID, row.AttrOr("id", ""), "the list row comes first")
+		_, oob := row.Attr("hx-swap-oob")
+		assert.False(t, oob, "the list row is the main swap")
+		flagRaisedIn("За DnD")(t, row)
+	})
+
+	t.Run("pager", func(t *testing.T) {
+		w := getLastStarted(t, d, "?pos=1", true)
+		assert.Equal(t, http.StatusNoContent, w.Code, "htmx swaps nothing on 204, so the shown row stays")
+		assert.Empty(t, w.Body.String())
+	})
 }

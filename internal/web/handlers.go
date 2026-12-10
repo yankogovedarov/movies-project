@@ -3,7 +3,6 @@ package web
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -12,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -220,60 +220,86 @@ func (h *Handlers) loadPrefs(c *gin.Context) db.GetUIPrefsRow {
 	return prefs
 }
 
-// lastStarted returns the most recently started media for the row above the
-// list (Bug 32): the media of the newest start event, whatever the filters
-// show. It is nil when nothing was ever started. The row must never break the
-// page, so a database problem is logged and also yields nil (like loadPrefs).
-func (h *Handlers) lastStarted(ctx context.Context) *db.MediaWithStats {
-	q := db.New(h.DB)
-	id, err := q.GetLastStartedMediaID(ctx)
-	if errors.Is(err, sql.ErrNoRows) {
+// recentStartedLimit is how many distinct media the row above the list pages
+// through (Bug 36: 50 — the user's choice; the bug text says 5).
+const recentStartedLimit = 50
+
+// recentStarted returns the history of the row above the list (Bug 36): the ids
+// of the distinct media with the newest starts, newest first, whatever the
+// filters show. The row must never break the page, so a database problem is
+// logged and yields nil (like loadPrefs).
+func (h *Handlers) recentStarted(ctx context.Context) []int64 {
+	ids, err := db.New(h.DB).ListRecentlyStartedMediaIDs(ctx, recentStartedLimit)
+	if err != nil {
+		h.log().Error("list recently started media failed", "err", err)
 		return nil
 	}
-	if err != nil {
-		h.log().Error("get last started media failed", "err", err)
+	return ids
+}
+
+// lastStartedAt returns the row above the list for the media at pos in the
+// history (Bug 32, Bug 36): 0 is the newest start, and a pos outside the history
+// goes to the nearest end. It is nil when nothing was ever started, and, like
+// recentStarted, when the database fails.
+func (h *Handlers) lastStartedAt(ctx context.Context, pos int) *templates.LastStarted {
+	ids := h.recentStarted(ctx)
+	if len(ids) == 0 {
 		return nil
 	}
-	m, err := q.GetMediaByID(ctx, id)
+	pos = max(0, min(pos, len(ids)-1))
+	id := ids[pos]
+	m, err := db.New(h.DB).GetMediaByID(ctx, id)
 	if err != nil {
-		h.log().Error("get media of last start failed", "id", id, "err", err)
+		h.log().Error("get media of recent start failed", "id", id, "pos", pos, "err", err)
 		return nil
 	}
 	s, err := db.FetchSingleMediaStats(ctx, h.DB, id)
 	if err != nil {
-		h.log().Error("fetch last started media stats failed", "id", id, "err", err)
+		h.log().Error("fetch recently started media stats failed", "id", id, "err", err)
 		return nil
 	}
-	return &db.MediaWithStats{Medium: m, MediaStats: s}
+	return &templates.LastStarted{Media: db.MediaWithStats{Medium: m, MediaStats: s}, Pos: pos, Count: len(ids)}
+}
+
+// lastStartedFor returns the row above the list for m at its place in the
+// history (Bug 36); Pos is -1 when m is not in it.
+func (h *Handlers) lastStartedFor(ctx context.Context, m db.MediaWithStats) *templates.LastStarted {
+	ids := h.recentStarted(ctx)
+	return &templates.LastStarted{Media: m, Pos: slices.Index(ids, m.ID), Count: len(ids)}
 }
 
 // writeMediaRows writes the HTMX response of an action on a media's row (Bug
 // 32). htmx sends the id of the row the form sits in as HX-Target: from the row
 // above the list that row is the main swap and the media's list row follows out
 // of band; from anywhere else (a list row, as before Bug 32) it is the other way
-// round. The row above the list is always re-read from the database, so it
-// stays right whichever media the action changed. Every part is a <tr>, so htmx
-// parses the response in one table context (see ListPage).
-func (h *Handlers) writeMediaRows(c *gin.Context, m db.Medium) {
+// round. Every part is a <tr>, so htmx parses the response in one table context
+// (see ListPage).
+//
+// Bug 36: the row above the list pages through the recently started media, and
+// its functions apply to the media it shows. So from that row it keeps the
+// media the action was on, at its place in the history: after a start that is
+// the newest one. From the list, a start (started) moves the row to the started
+// media, while a status or a flag change swaps it only while it shows the same
+// media (a conditional out-of-band swap), so a row paged to another media stays
+// where it is.
+func (h *Handlers) writeMediaRows(c *gin.Context, m db.Medium, started bool) {
 	ctx := c.Request.Context()
 	s, _ := db.FetchSingleMediaStats(ctx, h.DB, m.ID)
 	row := db.MediaWithStats{Medium: m, MediaStats: s}
-	last := h.lastStarted(ctx)
+	last := h.lastStartedFor(ctx, row)
 
 	c.Header("Content-Type", "text/html; charset=utf-8")
 	if c.GetHeader("HX-Target") == templates.LastStartedID {
-		if last == nil {
-			// The last start could not be read back. The row above the list is
-			// the one the user just clicked, so it keeps that media instead of
-			// disappearing.
-			last = &row
-		}
 		_ = templates.LastStartedRow(last).Render(ctx, c.Writer)
 		_ = templates.MediaRowOOB(row).Render(ctx, c.Writer)
 		return
 	}
 	_ = templates.MediaRow(row).Render(ctx, c.Writer)
-	_ = templates.LastStartedRowOOB(last).Render(ctx, c.Writer)
+	if started {
+		_ = templates.LastStartedRowOOB(last).Render(ctx, c.Writer)
+		return
+	}
+	_ = templates.LastStartedRowOOBIfShown(last).Render(ctx, c.Writer)
 }
 
 func (h *Handlers) Index(c *gin.Context) {
@@ -414,7 +440,7 @@ func (h *Handlers) Index(c *gin.Context) {
 		Dnd:    dndFilter,
 		Subs:   subsFilter,
 		Folder: folderFilter,
-	}, folders, h.lastStarted(ctx)).Render(ctx, c.Writer)
+	}, folders, h.lastStartedAt(ctx, 0)).Render(ctx, c.Writer)
 }
 
 func (h *Handlers) RandomNew(c *gin.Context) {
@@ -520,9 +546,10 @@ func (h *Handlers) RandomNew(c *gin.Context) {
 		// response in a <template>, where a leading <tr> keeps the whole response
 		// in one table context. Anything else in it would break: a <div>, <table>
 		// or <form> after the <tr> falls apart, and a <tr> after a <div> is
-		// dropped.
+		// dropped. Bug 36: a start always moves the row above the list, wherever
+		// it was paged to; the started film is the newest of the history.
 		_ = templates.MediaRowOOB(started).Render(ctx, c.Writer)
-		_ = templates.LastStartedRowOOB(&started).Render(ctx, c.Writer)
+		_ = templates.LastStartedRowOOB(h.lastStartedFor(ctx, started)).Render(ctx, c.Writer)
 		return
 	}
 
@@ -586,7 +613,7 @@ func (h *Handlers) setFlag(c *gin.Context, update func(ctx context.Context, q *d
 			c.Status(http.StatusNotFound)
 			return
 		}
-		h.writeMediaRows(c, media)
+		h.writeMediaRows(c, media, false)
 		return
 	}
 	c.Redirect(http.StatusSeeOther, "/")
@@ -639,7 +666,7 @@ func (h *Handlers) StartMedia(c *gin.Context) {
 		if err != nil {
 			updated = media
 		}
-		h.writeMediaRows(c, updated)
+		h.writeMediaRows(c, updated, true)
 		return
 	}
 	c.Redirect(http.StatusSeeOther, "/")
@@ -693,10 +720,38 @@ func (h *Handlers) ChangeStatus(c *gin.Context) {
 			updated = media
 			updated.CurrentStatus = newStatus
 		}
-		h.writeMediaRows(c, updated)
+		h.writeMediaRows(c, updated, false)
 		return
 	}
 	c.Redirect(http.StatusSeeOther, "/")
+}
+
+// LastStartedPage answers the pager of the row above the list (Bug 36):
+// GET /last-started?pos=N returns that row for the media at position N of the
+// history (0 is the newest start), which htmx swaps in place of the row. An
+// invalid or missing pos is 0, and one outside the history goes to the nearest
+// end. Without htmx (a typed address or a bookmark) it leads to the list, which
+// starts at the newest start again.
+func (h *Handlers) LastStartedPage(c *gin.Context) {
+	if !isHTMX(c) {
+		c.Redirect(http.StatusSeeOther, "/")
+		return
+	}
+	pos, err := strconv.Atoi(c.Query("pos"))
+	if err != nil {
+		pos = 0
+	}
+	ctx := c.Request.Context()
+	last := h.lastStartedAt(ctx, pos)
+	if last == nil {
+		// Nothing was started, or the history could not be read. htmx swaps
+		// nothing on 204, so the row stays as it is: a database problem never
+		// makes the row above the list disappear (the rule since Bug 32).
+		c.Status(http.StatusNoContent)
+		return
+	}
+	c.Header("Content-Type", "text/html; charset=utf-8")
+	_ = templates.LastStartedRow(last).Render(ctx, c.Writer)
 }
 
 func (h *Handlers) OpenFolder(c *gin.Context) {

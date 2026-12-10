@@ -18,29 +18,82 @@ templ MediaRowOOB(m db.MediaWithStats) {
 	</tr>
 }
 
-// LastStartedRow renders the row above the list with the most recently started
-// media (Bug 32): the cells of its list row, made larger by the
-// table.last-started CSS. With nothing started yet (nil) it is an empty hidden
-// row, so the first start still has an element to swap.
-templ LastStartedRow(m *db.MediaWithStats) {
-	if m == nil {
+// LastStartedRow renders the row above the list with a recently started media
+// (Bug 32): the cells of its list row, made larger by the table.last-started
+// CSS, then the pager through the history (Bug 36). The row names its media in
+// data-media-id, so a conditional out-of-band swap can tell which media it
+// shows. With nothing started yet (nil) it is an empty hidden row, so the first
+// start still has an element to swap.
+templ LastStartedRow(v *LastStarted) {
+	if v == nil {
 		<tr id={ LastStartedID } hidden></tr>
 	} else {
-		<tr id={ LastStartedID }>
-			@mediaRowCells(*m)
-		</tr>
+		@lastStartedRow(v, "")
 	}
 }
 
-// LastStartedRowOOB is LastStartedRow swapped out of band.
-templ LastStartedRowOOB(m *db.MediaWithStats) {
-	if m == nil {
+// LastStartedRowOOB is LastStartedRow swapped out of band, whatever media the
+// row shows now: after a start (Bug 36). Its callers build v with
+// lastStartedFor, which never returns nil, so the nil case is only a guard.
+templ LastStartedRowOOB(v *LastStarted) {
+	if v == nil {
 		<tr id={ LastStartedID } hidden hx-swap-oob="true"></tr>
 	} else {
-		<tr id={ LastStartedID } hx-swap-oob="true">
-			@mediaRowCells(*m)
-		</tr>
+		@lastStartedRow(v, "true")
 	}
+}
+
+// LastStartedRowOOBIfShown is LastStartedRow swapped out of band only while the
+// row shows the same media (Bug 36): after a status or a flag change from the
+// list, so a row paged to another media stays where it is. As in
+// LastStartedRowOOB, the nil case is only a guard (lastStartedFor never returns
+// nil): without a media there is nothing to update, so it renders nothing.
+templ LastStartedRowOOBIfShown(v *LastStarted) {
+	if v != nil {
+		@lastStartedRow(v, lastStartedOOBIfShown(v.Media.ID))
+	}
+}
+
+// lastStartedRow is the row the three components above share: v's media with
+// the pager. It is swapped out of band with the hx-swap-oob value oob, unless
+// oob is "".
+templ lastStartedRow(v *LastStarted, oob string) {
+	<tr
+		id={ LastStartedID }
+		data-media-id={ strconv.FormatInt(v.Media.ID, 10) }
+		if oob != "" {
+			hx-swap-oob={ oob }
+		}
+	>
+		@mediaRowCells(v.Media)
+		@lastStartedPager(v)
+	</tr>
+}
+
+// lastStartedPager renders the last cell of the row above the list (Bug 36):
+// ‹ N/M › pages through the recently started media without leaving the page.
+// ‹ goes to a more recently started one (pos−1), › to an earlier one (pos+1),
+// and the answer replaces the row. At either end the arrow is disabled and has
+// no hx-get. A media outside the history (Pos -1) has no label; its › leads to
+// the newest start.
+templ lastStartedPager(v *LastStarted) {
+	<td class="pager">
+		<div class="pager-grid">
+			if v.Pos > 0 {
+				<button type="button" class="icon-btn" title="По-късно пуснат" hx-get={ lastStartedPageURL(v.Pos - 1) } hx-target="closest tr" hx-swap="outerHTML">‹</button>
+			} else {
+				<button type="button" class="icon-btn" title="По-късно пуснат" disabled>‹</button>
+			}
+			if v.Pos >= 0 {
+				<span class="pager-pos">{ pagerLabel(v) }</span>
+			}
+			if v.Pos+1 < v.Count {
+				<button type="button" class="icon-btn" title="По-рано пуснат" hx-get={ lastStartedPageURL(v.Pos + 1) } hx-target="closest tr" hx-swap="outerHTML">›</button>
+			} else {
+				<button type="button" class="icon-btn" title="По-рано пуснат" disabled>›</button>
+			}
+		</div>
+	</td>
 }
 
 // Flash renders a short status message into the #flash region (templ auto-escapes msg).
@@ -121,7 +174,7 @@ templ flagButton(id int64, route string, raised int64, title string, icon string
 	</form>
 }
 
-templ ListPage(media []db.MediaWithStats, f Filters, folders []string, last *db.MediaWithStats) {
+templ ListPage(media []db.MediaWithStats, f Filters, folders []string, last *LastStarted) {
 	<!DOCTYPE html>
 	<html lang="bg">
 		<head>
@@ -226,8 +279,10 @@ templ ListPage(media []db.MediaWithStats, f Filters, folders []string, last *db.
 				.filter-active .flag-icon { filter: none; }
 				/* Bug 32: the row above the list with the last started media is about 1.35×
 				   a list row — the font, the buttons and the size/status/actions columns.
-				   Scoped to table.last-started, so the list below stays as it is. */
-				table.last-started { margin-bottom: 0.5rem; }
+				   Scoped to table.last-started, so the list below stays as it is.
+				   Bug 36: only a thin margin below it, so the media count sits right under
+				   the row. */
+				table.last-started { margin-bottom: 0.1rem; }
 				table.last-started td { font-size: 1.15rem; line-height: 2.2rem; }
 				table.last-started button.filename-link,
 				table.last-started a.folder-link { font-size: 1.15rem; height: 2.2rem; line-height: 2.2rem; }
@@ -237,6 +292,16 @@ templ ListPage(media []db.MediaWithStats, f Filters, folders []string, last *db.
 				/* Five 1.85rem buttons with 0.1rem gaps, plus the cell padding. */
 				table.last-started td.actions { width: 10.5rem; }
 				table.last-started button.icon-btn { width: 1.85rem; height: 1.85rem; font-size: 1.1rem; }
+				/* Bug 36: the pager ‹ N/M › is the last cell of the row: two 1.85rem arrows
+				   (the rule above) and a label up to "50/50", plus the cell padding. Like
+				   .actions-grid, the layout sits on an inline-flex wrapper in the cell, not
+				   on the cell. */
+				table.last-started td.pager { width: 7.2rem; white-space: nowrap; }
+				table.last-started .pager-grid { display: inline-flex; flex-wrap: nowrap; gap: 0.1rem; align-items: center; }
+				table.last-started .pager-pos { font-size: 0.95rem; min-width: 2.5rem; text-align: center; }
+				/* Bug 36: the number of media the list shows, in small print under the row
+				   above the list. */
+				.media-count { font-size: 0.8rem; line-height: 1.2; color: var(--pico-muted-color); margin: 0 0 0.3rem; }
 				@media (max-width: 768px) {
 					th.size, td.size, th.folder, td.folder { display: none; }
 				}
@@ -359,6 +424,10 @@ templ ListPage(media []db.MediaWithStats, f Filters, folders []string, last *db.
 					</tbody>
 				</table>
 				<div id="media-list">
+					// Bug 36: the number of media the list shows, under the row above the
+					// list. Inside #media-list, so the live search (hx-select) brings it
+					// along with the rows.
+					<p class="media-count">Филми: { strconv.Itoa(len(media)) }</p>
 					if len(media) == 0 {
 						<p>Няма намерени медии.</p>
 					} else {

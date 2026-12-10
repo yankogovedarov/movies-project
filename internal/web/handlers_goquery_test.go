@@ -1102,7 +1102,9 @@ func getPage(t *testing.T, d *sql.DB, target string) *goquery.Document {
 
 // The row above the list is a copy of the last started media's list row: the
 // name starts it again, the folder opens Explorer, then size, status and the
-// ○ ▶ 👍 👎 ⚠ forms.
+// ○ ▶ 👍 👎 ⚠ forms. Bug 36: the row names its media in data-media-id and ends
+// with the pager — the newest of two starts is 1/2, so ‹ is disabled and ›
+// leads to pos 1.
 func TestIndex_LastStartedRow_ShowsLastStarted(t *testing.T) {
 	d := openTestDB(t)
 	seedMedia(t, d, []scanner.VideoFile{
@@ -1117,6 +1119,13 @@ func TestIndex_LastStartedRow_ShowsLastStarted(t *testing.T) {
 	require.Equal(t, 1, row.Length(), "expected the last started row in its own table")
 	_, hidden := row.Attr("hidden")
 	assert.False(t, hidden, "a started media makes the row visible")
+	assert.Equal(t, fmt.Sprint(beta), row.AttrOr("data-media-id", ""), "the row names its media")
+	assertPager(t, row, 0, 2)
+	assert.Equal(t, "1/2", strings.TrimSpace(row.Find("td.pager span.pager-pos").Text()))
+	_, newerDisabled := row.Find("td.pager button[title='По-късно пуснат']").Attr("disabled")
+	assert.True(t, newerDisabled, "nothing was started after the newest start")
+	assert.Equal(t, "/last-started?pos=1", row.Find("td.pager button[title='По-рано пуснат']").AttrOr("hx-get", ""),
+		"› leads to the start before it")
 
 	start := fmt.Sprintf("/media/%d/start", beta)
 	form := row.Find("td.filename form")
@@ -1303,4 +1312,52 @@ func TestIndex_FlagIcons_HaveFlagIconSpan(t *testing.T) {
 	assert.Equal(t, 0, disk.Find("span.flag-icon").Length(), "↕ is no flag")
 
 	assert.Equal(t, 9, doc.Find("span.flag-icon").Length(), "only the three flags of the two rows and the nav bar have it")
+}
+
+// ---------------------------------------------------------------------------
+// Bug 36: брой филми под горния ред
+// ---------------------------------------------------------------------------
+
+// A small line under the row above the list says how many media the list shows
+// — after the filters, the folder and the search. It is the first element inside
+// #media-list, so the live search (hx-select="#media-list") brings it along, and
+// an empty list says "Филми: 0" above "Няма намерени медии.".
+func TestIndex_MediaCount_ShowsListedCount(t *testing.T) {
+	d := openTestDB(t)
+	seedMedia(t, d, []scanner.VideoFile{
+		{Filename: "Alpha.mkv", FolderRelativePath: `Action\Alpha`, SizeBytes: 1_000_000_000},
+		{Filename: "Beta.mkv", FolderRelativePath: `Drama\Beta`, SizeBytes: 2_000_000_000},
+		{Filename: "Gamma.mkv", FolderRelativePath: `Drama\Gamma`, SizeBytes: 3_000_000_000},
+	})
+	startViaRoute(t, d, mediaIDByName(t, d, "Beta.mkv"))
+
+	// Every target names status, q and folder: a missing one would fall back to
+	// the value the previous request remembered.
+	for _, tc := range []struct {
+		name, target, want string
+		rows               int
+	}{
+		{"all", "/?status=all&q=&folder=all", "Филми: 3", 3},
+		{"status filter", "/?status=started&q=&folder=all", "Филми: 1", 1},
+		{"folder", "/?status=all&q=&folder=Drama", "Филми: 2", 2},
+		{"search", "/?status=all&q=gamma&folder=all", "Филми: 1", 1},
+		{"empty list", "/?status=all&q=nothing&folder=all", "Филми: 0", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := getPage(t, d, tc.target)
+
+			count := doc.Find(".media-count")
+			require.Equal(t, 1, count.Length(), "expected one count line")
+			assert.Equal(t, tc.want, strings.TrimSpace(count.Text()))
+			assert.Equal(t, tc.rows, doc.Find("#media-list tbody tr").Length(), "the count is the number of list rows")
+
+			list := doc.Find("#media-list").Children()
+			assert.True(t, list.First().Is("p.media-count"), "the count must be the first element inside #media-list")
+			if tc.rows == 0 {
+				assert.Equal(t, "Няма намерени медии.", strings.TrimSpace(list.Eq(1).Text()), "the empty-list message follows the count")
+			} else {
+				assert.True(t, list.Eq(1).Is("figure"), "the table follows the count")
+			}
+		})
+	}
 }

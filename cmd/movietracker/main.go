@@ -175,6 +175,7 @@ func main() {
 	r.POST("/media/:id/for-dnd", h.SetForDnd)
 	r.POST("/media/:id/for-deletion", h.SetForDeletion)
 	r.POST("/media/:id/wrong-subs", h.SetWrongSubs)
+	r.GET("/last-started", h.LastStartedPage)
 	r.POST("/scan", h.Scan)
 	r.GET("/static/*filepath", h.StaticFile)
 

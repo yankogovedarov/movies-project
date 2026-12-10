@@ -39,17 +39,6 @@ func (q *Queries) CountOnDisk(ctx context.Context) (int64, error) {
 	return count, err
 }
 
-const getLastStartedMediaID = `-- name: GetLastStartedMediaID :one
-SELECT media_id FROM start_events ORDER BY id DESC LIMIT 1
-`
-
-func (q *Queries) GetLastStartedMediaID(ctx context.Context) (int64, error) {
-	row := q.db.QueryRowContext(ctx, getLastStartedMediaID)
-	var media_id int64
-	err := row.Scan(&media_id)
-	return media_id, err
-}
-
 const getMediaByID = `-- name: GetMediaByID :one
 SELECT id, filename, folder_relative_path, file_size_bytes, current_status, on_disk, created_at, file_created_at, for_deletion, for_dnd, wrong_subs
 FROM media WHERE id = ?
@@ -205,6 +194,38 @@ func (q *Queries) ListOnDiskMedia(ctx context.Context) ([]Medium, error) {
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRecentlyStartedMediaIDs = `-- name: ListRecentlyStartedMediaIDs :many
+SELECT se.media_id
+FROM start_events se
+JOIN media m ON m.id = se.media_id
+GROUP BY se.media_id
+ORDER BY MAX(se.id) DESC
+LIMIT ?
+`
+
+func (q *Queries) ListRecentlyStartedMediaIDs(ctx context.Context, limit int64) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, listRecentlyStartedMediaIDs, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var media_id int64
+		if err := rows.Scan(&media_id); err != nil {
+			return nil, err
+		}
+		items = append(items, media_id)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
