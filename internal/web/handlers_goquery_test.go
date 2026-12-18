@@ -1100,11 +1100,12 @@ func getPage(t *testing.T, d *sql.DB, target string) *goquery.Document {
 	return parseBody(t, w.Body.String())
 }
 
-// The row above the list is a copy of the last started media's list row: the
-// name starts it again, the folder opens Explorer, then size, status and the
-// ○ ▶ 👍 👎 ⚠ forms. Bug 36: the row names its media in data-media-id and ends
-// with the pager — the newest of two starts is 1/2, so ‹ is disabled and ›
-// leads to pos 1.
+// The row above the list shows the last started media with the cells of its
+// list row: the name starts it again, the folder opens Explorer, then the
+// ○ ▶ 👍 👎 ⚠ forms. Bug 37: without the size and the status, so the name and
+// the folder get the room; the list row keeps them. Bug 36: the row names its
+// media in data-media-id and ends with the pager — the newest of two starts is
+// 1/2, so ‹ is disabled and › leads to pos 1.
 func TestIndex_LastStartedRow_ShowsLastStarted(t *testing.T) {
 	d := openTestDB(t)
 	seedMedia(t, d, []scanner.VideoFile{
@@ -1115,7 +1116,8 @@ func TestIndex_LastStartedRow_ShowsLastStarted(t *testing.T) {
 	startViaRoute(t, d, mediaIDByName(t, d, "Alpha.mkv"))
 	startViaRoute(t, d, beta)
 
-	row := getPage(t, d, "/").Find("table.last-started tr#last-started")
+	doc := getPage(t, d, "/")
+	row := doc.Find("table.last-started tr#last-started")
 	require.Equal(t, 1, row.Length(), "expected the last started row in its own table")
 	_, hidden := row.Attr("hidden")
 	assert.False(t, hidden, "a started media makes the row visible")
@@ -1139,8 +1141,24 @@ func TestIndex_LastStartedRow_ShowsLastStarted(t *testing.T) {
 	assert.Equal(t, fmt.Sprintf("/media/%d/open-folder", beta), folder.AttrOr("hx-get", ""), "the folder opens Explorer")
 	assert.Equal(t, `Films\Beta`, strings.TrimSpace(folder.Text()))
 
-	assert.Equal(t, "2.3 GB", strings.TrimSpace(row.Find("td.size").Text()))
-	assert.Equal(t, "Старт", strings.TrimSpace(row.Find("td.status").Text()))
+	cells := func(tr *goquery.Selection) []string {
+		var got []string
+		tr.Children().Each(func(_ int, td *goquery.Selection) {
+			got = append(got, goquery.NodeName(td)+"."+td.AttrOr("class", ""))
+		})
+		return got
+	}
+	assert.Equal(t, []string{"td.filename", "td.folder", "td.actions", "td.pager"}, cells(row),
+		"Bug 37: the row has no size and no status")
+	assert.Equal(t, 0, row.Find("td.size, td.status").Length(), "Bug 37: the row has no size and no status")
+
+	// Bug 37 leaves the list row as it was: Beta's row keeps its size and status.
+	listRow := doc.Find(fmt.Sprintf("#media-list tr#media-%d", beta))
+	require.Equal(t, 1, listRow.Length(), "expected Beta's list row")
+	assert.Equal(t, []string{"td.filename", "td.folder", "td.size", "td.status", "td.actions"}, cells(listRow),
+		"the list row keeps every cell")
+	assert.Equal(t, "2.3 GB", strings.TrimSpace(listRow.Find("td.size").Text()))
+	assert.Equal(t, "Старт", strings.TrimSpace(listRow.Find("td.status").Text()))
 
 	forms := row.Find("td.actions form")
 	require.Equal(t, 5, forms.Length(), "expected the ○ ▶ 👍 👎 ⚠ forms")
@@ -1312,6 +1330,39 @@ func TestIndex_FlagIcons_HaveFlagIconSpan(t *testing.T) {
 	assert.Equal(t, 0, disk.Find("span.flag-icon").Length(), "↕ is no flag")
 
 	assert.Equal(t, 9, doc.Find("span.flag-icon").Length(), "only the three flags of the two rows and the nav bar have it")
+}
+
+// Bug 37: a row's flag button names its flag in a class "flag-" + route, so the
+// CSS can fade the lowered ⚠ alone — in the list row and in the row above the
+// list. ○ and ▶ are no flags and have no such class.
+func TestIndex_FlagButtons_CarryRouteClass(t *testing.T) {
+	d := openTestDB(t)
+	startViaRoute(t, d, seedOne(t, d))
+	doc := getPage(t, d, "/")
+
+	for _, scope := range []struct{ name, selector string }{
+		{"list row", "#media-list td.actions button.icon-btn[title='%s']"},
+		{"row above the list", "table.last-started td.actions button.icon-btn[title='%s']"},
+	} {
+		for _, flag := range []struct{ title, class string }{
+			{"За DnD", "flag-for-dnd"},
+			{"За изтриване", "flag-for-deletion"},
+			{"Грешни субтитри", "flag-wrong-subs"},
+		} {
+			btn := doc.Find(fmt.Sprintf(scope.selector, flag.title))
+			require.Equal(t, 1, btn.Length(), "%s: expected one %s button", scope.name, flag.title)
+			assert.True(t, btn.HasClass(flag.class), "%s: the %s button must have class %s, got %q",
+				scope.name, flag.title, flag.class, btn.AttrOr("class", ""))
+		}
+
+		for _, title := range []string{"Нова", "Стартирана"} {
+			btn := doc.Find(fmt.Sprintf(scope.selector, title))
+			require.Equal(t, 1, btn.Length(), "%s: expected one %s button", scope.name, title)
+			for _, class := range strings.Fields(btn.AttrOr("class", "")) {
+				assert.False(t, strings.HasPrefix(class, "flag-"), "%s: %s is no flag, got class %q", scope.name, title, class)
+			}
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------

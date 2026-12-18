@@ -240,13 +240,68 @@ def test_like_dislike_exclude_in_row(page: Page):
             )
 
 
+def test_wrong_subs_lowered_is_faded(page: Page):
+    # Bug 37: in the rows a lowered ⚠ is faded (opacity 0.4) and a raised one is
+    # at full strength, so a raised ⚠ stands out: selecting a row's flag changes
+    # only the icon's colour, the button's background stays Pico's blue. 👍 👎
+    # and the nav bar's ⚠ are not faded.
+    subs_title = "Грешни субтитри"
+    page.goto(BASE_URL)
+    expect(page.locator(f".filter-btns a.filter-btn[title='{subs_title}'] .flag-icon")).to_have_css(
+        "opacity", "1"
+    )
+    if not _has_media(page):
+        pytest.skip("No media available: the nav bar passed, the rows were not checked")
+
+    # Whatever the list and the row above it show right now (real data).
+    icons = page.locator("td.actions button.icon-btn .flag-icon").evaluate_all(
+        "els => els.map(e => { const b = e.closest('button');"
+        " return [b.title, b.classList.contains('filter-active'), getComputedStyle(e).opacity]; })"
+    )
+    for title, raised, opacity in icons:
+        want = "0.4" if title == subs_title and not raised else "1"
+        assert opacity == want, (
+            f"a {'raised' if raised else 'lowered'} {title!r} flag has opacity {opacity}, want {want}"
+        )
+
+    subs_selector = f"td.actions button.icon-btn[title='{subs_title}']"
+    lowered = page.locator("#media-list tbody tr").filter(
+        has=page.locator(f"{subs_selector}:not(.filter-active)")
+    )
+    if lowered.count() == 0:
+        pytest.skip("No media without the ⚠ flag: the opacities were checked, the click was not")
+    row_id = lowered.first.get_attribute("id")
+    button = page.locator(f"#media-list tr#{row_id}").locator(subs_selector)
+    icon = button.locator(".flag-icon")
+    active = re.compile(r"\bfilter-active\b")
+
+    try:
+        expect(icon).to_have_css("opacity", "0.4")
+        # A marker on window: a full page reload would wipe it.
+        page.evaluate("window.__noReload = 1")
+        button.click()
+        expect(button).to_have_class(active)
+        expect(icon).to_have_css("opacity", "1")
+        assert page.evaluate("window.__noReload") == 1, (
+            "clicking ⚠ reloaded the page instead of swapping the row in place"
+        )
+    finally:
+        # Lowered also when the test fails half-way: the server and its dev
+        # database are shared by the whole e2e session and by later runs. value=0
+        # always lowers, so doing it twice is safe.
+        page.request.post(
+            f"{BASE_URL}/media/{row_id.removeprefix('media-')}/wrong-subs",
+            form={"value": "0"},
+        )
+
+
 # ---------------------------------------------------------------------------
 # Случаен филм (🎲)
 # ---------------------------------------------------------------------------
 
 def test_random_shows_film_in_last_started_row(page: Page):
     # Bug 32: 🎲 no longer writes „🎲 Стартирах: …" — the started film shows in
-    # the large row above the list, without a reload, and its list row is
+    # the row above the list, without a reload, and its list row is
     # updated in place (both out-of-band swaps). The server runs with
     # MOVIETRACKER_NO_LAUNCH=1, so no VLC window opens.
     page.goto(BASE_URL)
@@ -387,27 +442,60 @@ def test_last_started_row_flag_updates_both_rows(page: Page):
             )
 
 
-def test_last_started_row_is_larger(page: Page):
-    # Bug 32: the name and the buttons of the row above the list are larger than
-    # those of a list row.
+def test_last_started_row_matches_list(page: Page):
+    # Bug 37: the row above the list has the font and the buttons of a list row
+    # (Bug 32 made them larger) and shows no size and no status, so long names
+    # and folders get the room. Its „Стартирана N пъти…" label stays on one line,
+    # cut with „…"; the list's label is left as it was.
     page.goto(BASE_URL)
     if _last_started_media_id(page) is None or not _has_media(page):
         pytest.skip("Nothing was started yet or no media in the list")
     last = page.locator(LAST_STARTED)
 
-    font_size = "el => parseFloat(getComputedStyle(el).fontSize)"
+    font_size = "el => getComputedStyle(el).fontSize"
     top_font = last.locator("button.filename-link").evaluate(font_size)
     list_font = page.locator("#media-list button.filename-link").first.evaluate(font_size)
-    assert top_font >= 1.2 * list_font, (
-        f"name font {top_font}px above the list should be larger than {list_font}px"
+    assert top_font == list_font, (
+        f"name font {top_font} above the list should be the list's {list_font}"
     )
 
+    # The first button of the row above the list is ○ (the pager comes last).
     top_box = last.locator("button.icon-btn").first.bounding_box()
     list_box = page.locator("#media-list button.icon-btn").first.bounding_box()
     assert top_box is not None and list_box is not None
-    assert top_box["height"] >= 1.2 * list_box["height"], (
-        f"icon button height {top_box['height']} above the list should be larger "
-        f"than {list_box['height']}"
+    assert abs(top_box["height"] - list_box["height"]) < 0.5, (
+        f"icon button height {top_box['height']} above the list should be the "
+        f"list's {list_box['height']}"
+    )
+
+    expect(last.locator("td.size")).to_have_count(0)
+    expect(last.locator("td.status")).to_have_count(0)
+
+    # „…" is only in the row above the list (the user's decision): the list's
+    # label may still wrap.
+    list_info = page.locator("#media-list .start-info")
+    if list_info.count():
+        expect(list_info.first).to_have_css("white-space", "normal")
+
+    info = last.locator(".start-info")
+    expect(info).to_have_count(1)
+    expect(info).to_have_css("white-space", "nowrap")
+    expect(info).to_have_css("overflow-x", "hidden")
+    expect(info).to_have_css("text-overflow", "ellipsis")
+    # However long the label, it keeps to one line. A long tail is added in the
+    # page, so the check does not depend on the length of the real data.
+    height, line_height, overflows = info.evaluate(
+        "el => { el.textContent += ' ' + 'дълъг етикет '.repeat(40);"
+        " const cs = getComputedStyle(el);"
+        " const lh = cs.lineHeight.endsWith('px') ? parseFloat(cs.lineHeight)"
+        "   : parseFloat(cs.lineHeight) * parseFloat(cs.fontSize);"
+        " return [el.offsetHeight, lh, el.scrollWidth > el.clientWidth]; }"
+    )
+    # Without it the label would fit, and neither the one line nor the „…"
+    # (overflow-x: hidden with text-overflow: ellipsis) would be put to the test.
+    assert overflows, "the long tail must overflow the label's box"
+    assert height < 2 * line_height, (
+        f"the label is {height}px high, more than one line of {line_height}px"
     )
 
 

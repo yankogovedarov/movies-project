@@ -19,11 +19,13 @@ templ MediaRowOOB(m db.MediaWithStats) {
 }
 
 // LastStartedRow renders the row above the list with a recently started media
-// (Bug 32): the cells of its list row, made larger by the table.last-started
-// CSS, then the pager through the history (Bug 36). The row names its media in
-// data-media-id, so a conditional out-of-band swap can tell which media it
-// shows. With nothing started yet (nil) it is an empty hidden row, so the first
-// start still has an element to swap.
+// (Bug 32): the name, the folder and the functions of its list row, then the
+// pager through the history (Bug 36). Bug 37: the cells have the list row's
+// font and buttons, and the size and status cells are left out, so a long name
+// and folder get the room. The row names its media in data-media-id, so a
+// conditional out-of-band swap can tell which media it shows. With nothing
+// started yet (nil) it is an empty hidden row, so the first start still has an
+// element to swap.
 templ LastStartedRow(v *LastStarted) {
 	if v == nil {
 		<tr id={ LastStartedID } hidden></tr>
@@ -55,8 +57,9 @@ templ LastStartedRowOOBIfShown(v *LastStarted) {
 }
 
 // lastStartedRow is the row the three components above share: v's media with
-// the pager. It is swapped out of band with the hx-swap-oob value oob, unless
-// oob is "".
+// the pager. Bug 37: it takes the list row's name, folder and functions cells,
+// without its size and status (mediaInfoCells). It is swapped out of band with
+// the hx-swap-oob value oob, unless oob is "".
 templ lastStartedRow(v *LastStarted, oob string) {
 	<tr
 		id={ LastStartedID }
@@ -65,7 +68,8 @@ templ lastStartedRow(v *LastStarted, oob string) {
 			hx-swap-oob={ oob }
 		}
 	>
-		@mediaRowCells(v.Media)
+		@mediaNameCells(v.Media)
+		@mediaActionsCell(v.Media)
 		@lastStartedPager(v)
 	</tr>
 }
@@ -101,7 +105,18 @@ templ Flash(msg string) {
 	<span>{ msg }</span>
 }
 
+// mediaRowCells renders the cells of a list row. Bug 37: they are split into
+// three parts, so the row above the list can leave out the size and the status
+// (lastStartedRow) and still get every change of the other cells.
 templ mediaRowCells(m db.MediaWithStats) {
+	@mediaNameCells(m)
+	@mediaInfoCells(m)
+	@mediaActionsCell(m)
+}
+
+// mediaNameCells renders the name, which starts the media, with its start
+// info, and the folder, which opens Explorer.
+templ mediaNameCells(m db.MediaWithStats) {
 		<td class="filename">
 			<form
 				action={ templ.SafeURL("/media/" + strconv.FormatInt(m.ID, 10) + "/start") }
@@ -125,8 +140,17 @@ templ mediaRowCells(m db.MediaWithStats) {
 				title={ m.FolderRelativePath }
 			>{ m.FolderRelativePath }</a>
 		</td>
+}
+
+// mediaInfoCells renders the size and the status of a list row.
+templ mediaInfoCells(m db.MediaWithStats) {
 		<td class="size">{ formatSize(m.FileSizeBytes) }</td>
 		<td class="status"><span class={ "status-" + statusClass(m.CurrentStatus) }>{ statusShort(m.CurrentStatus) }</span></td>
+}
+
+// mediaActionsCell renders the row's functions: the status forms ○ ▶ and the
+// flags 👍 👎 ⚠.
+templ mediaActionsCell(m db.MediaWithStats) {
 		<td class="actions">
 			<div class="actions-grid">
 				<form
@@ -160,7 +184,8 @@ templ mediaRowCells(m db.MediaWithStats) {
 // flagButton renders a row's toggle for one of the three flags (Bug 30): a form
 // that posts value 1 (raise) or 0 (clear) to the flag's route and swaps the row
 // in place. A raised flag is highlighted and its icon is yellow, a lowered one
-// is grey (Bug 33, see .flag-icon).
+// is grey (Bug 33, see .flag-icon). Bug 37: the button names its flag in the
+// class "flag-" + route, so the CSS can fade the lowered ⚠ alone.
 templ flagButton(id int64, route string, raised int64, title string, icon string) {
 	<form
 		action={ templ.SafeURL("/media/" + strconv.FormatInt(id, 10) + "/" + route) }
@@ -170,7 +195,7 @@ templ flagButton(id int64, route string, raised int64, title string, icon string
 		hx-swap="outerHTML"
 	>
 		<input type="hidden" name="value" value={ toggleFlag(raised) }/>
-		<button type="submit" class={ "icon-btn", templ.KV("filter-active", raised == 1) } title={ title }><span class="flag-icon">{ icon }</span></button>
+		<button type="submit" class={ "icon-btn", "flag-" + route, templ.KV("filter-active", raised == 1) } title={ title }><span class="flag-icon">{ icon }</span></button>
 	</form>
 }
 
@@ -274,31 +299,34 @@ templ ListPage(media []db.MediaWithStats, f Filters, folders []string, last *Las
 				}
 				/* Bug 33: 👍 👎 ⚠ are colour emoji, so they always look yellow on their own.
 				   The filter sits on the icon, not on the button, so the button's background
-				   and border stay like its neighbours'. Applies to the rows and the nav bar. */
+				   and border stay like its neighbours'. Applies to the rows and the nav bar.
+				   Bug 37: in the rows a lowered ⚠ is faded as well. The .filter-active
+				   background there is --pico-primary, the same colour as Pico's default
+				   button background --pico-primary-background (#0172ad in the light theme),
+				   so selecting a row's flag changes only the icon's colour, which is barely
+				   visible for the small ⚠. 👍 👎 and the nav bar stay as they are. */
 				.flag-icon { filter: grayscale(1); }
 				.filter-active .flag-icon { filter: none; }
-				/* Bug 32: the row above the list with the last started media is about 1.35×
-				   a list row — the font, the buttons and the size/status/actions columns.
-				   Scoped to table.last-started, so the list below stays as it is.
+				td.actions .icon-btn.flag-wrong-subs:not(.filter-active) .flag-icon { opacity: 0.4; }
+				/* Bug 32: the row above the list with the last started media, in a table of
+				   its own. Bug 37: it has the font and the buttons of a list row and no size
+				   and no status (lastStartedRow), so a long name and folder get the room.
 				   Bug 36: only a thin margin below it, so the media count sits right under
 				   the row. */
 				table.last-started { margin-bottom: 0.1rem; }
-				table.last-started td { font-size: 1.15rem; line-height: 2.2rem; }
-				table.last-started button.filename-link,
-				table.last-started a.folder-link { font-size: 1.15rem; height: 2.2rem; line-height: 2.2rem; }
-				table.last-started .start-info { font-size: 0.95rem; }
-				table.last-started td.size { width: 6rem; }
-				table.last-started td.status { width: 5.4rem; }
-				/* Five 1.85rem buttons with 0.1rem gaps, plus the cell padding. */
-				table.last-started td.actions { width: 10.5rem; }
-				table.last-started button.icon-btn { width: 1.85rem; height: 1.85rem; font-size: 1.1rem; }
-				/* Bug 36: the pager ‹ N/M › is the last cell of the row: two 1.85rem arrows
-				   (the rule above) and a label up to "50/50", plus the cell padding. Like
-				   .actions-grid, the layout sits on an inline-flex wrapper in the cell, not
-				   on the cell. */
-				table.last-started td.pager { width: 7.2rem; white-space: nowrap; }
+				/* Bug 37: the start info stays on one line, cut with "…". Only here: in the
+				   list it may wrap. */
+				table.last-started .start-info { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+				/* Bug 36: the pager ‹ N/M › is the last cell of the row. Like .actions-grid,
+				   the layout sits on an inline-flex wrapper in the cell, not on the cell.
+				   Bug 37: two 1.35rem arrows (button.icon-btn), two 0.1rem gaps and the
+				   2.5rem label, plus the 0.6rem cell padding, make 6rem — an exact fit with
+				   no slack, so the width must change with the size of button.icon-btn or
+				   the gap. The label keeps the cell's font, where "50/50" is about 2.2rem
+				   wide; its minimum width keeps it centred and the arrows in place. */
+				table.last-started td.pager { width: 6rem; white-space: nowrap; }
 				table.last-started .pager-grid { display: inline-flex; flex-wrap: nowrap; gap: 0.1rem; align-items: center; }
-				table.last-started .pager-pos { font-size: 0.95rem; min-width: 2.5rem; text-align: center; }
+				table.last-started .pager-pos { min-width: 2.5rem; text-align: center; }
 				/* Bug 36: the number of media the list shows, in small print under the row
 				   above the list. */
 				.media-count { font-size: 0.8rem; line-height: 1.2; color: var(--pico-muted-color); margin: 0 0 0.3rem; }

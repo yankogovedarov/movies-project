@@ -1512,10 +1512,13 @@ func TestRandomNew_HTMX_BothRowsOOB_NoFlash(t *testing.T) {
 		assert.Equal(t, "true", row.AttrOr("hx-swap-oob", ""), "row %s must be swapped out of band", rowID)
 		assert.Equal(t, "OobMovie.mkv", strings.TrimSpace(row.Find("td.filename button.filename-link").Text()), rowID)
 		assert.Contains(t, row.Find(".start-info").Text(), "Стартирана 1 пъти", rowID)
-		assert.Equal(t, "Старт", strings.TrimSpace(row.Find("td.status").Text()), rowID)
 		if rowID == "last-started" {
+			// Bug 37: the row above the list shows no status.
+			assert.Equal(t, 0, row.Find("td.status").Length(), "the row above the list has no status")
 			// Bug 36: a start makes the film the newest of the history.
 			assertPager(t, row, 0, 1)
+		} else {
+			assert.Equal(t, "Старт", strings.TrimSpace(row.Find("td.status").Text()), rowID)
 		}
 	})
 	assert.ElementsMatch(t, []string{fmt.Sprintf("media-%d", id), "last-started"}, ids,
@@ -1891,6 +1894,11 @@ var mediaActions = []struct {
 		assert.Contains(t, row.Find(".start-info").Text(), "Стартирана 2 пъти")
 	}},
 	{route: "status", form: "status=new", check: func(t *testing.T, row *goquery.Selection) {
+		if row.AttrOr("id", "") == "last-started" {
+			// Bug 37: the row above the list shows no status.
+			assert.Equal(t, 0, row.Find("td.status").Length(), "the row above the list has no status")
+			return
+		}
 		assert.Equal(t, "Нова", strings.TrimSpace(row.Find("td.status").Text()))
 	}},
 	{route: "for-dnd", form: "value=1", check: flagRaisedIn("За DnD")},
