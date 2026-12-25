@@ -930,7 +930,7 @@ func TestIndex_RowFlagButtons(t *testing.T) {
 	rows["Plain.mkv"].Find("td.actions button.icon-btn").Each(func(_ int, btn *goquery.Selection) {
 		icons = append(icons, strings.TrimSpace(btn.Text()))
 	})
-	assert.Equal(t, []string{"○", "▶", "👍", "👎", "⚠️"}, icons, "the row reads ○ ▶ 👍 👎 ⚠️")
+	assert.Equal(t, []string{"○", "▶", "👍", "👎", "⚠️", "CC"}, icons, "the row reads ○ ▶ 👍 👎 ⚠️ CC")
 
 	for _, flag := range []struct{ title, icon, route string }{
 		{"За DnD", "👍", "for-dnd"},

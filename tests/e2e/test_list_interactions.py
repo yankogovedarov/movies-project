@@ -46,12 +46,12 @@ def test_list_has_scan_button_in_navbar(page: Page):
 
 
 def test_actions_has_status_and_flag_buttons(page: Page):
-    # 2 status buttons (○ ▶) + 3 flags 👍 👎 ⚠ (Bug 30).
+    # 2 status buttons (○ ▶) + 3 flags 👍 👎 ⚠ (Bug 30) + CC, the subtitles (Bug 38).
     page.goto(BASE_URL)
     if not _has_media(page):
         pytest.skip("No media available")
     row = page.locator("#media-list tbody tr").first
-    assert row.locator("td.actions button.icon-btn").count() == 5
+    assert row.locator("td.actions button.icon-btn").count() == 6
     for title in ("За DnD", "За изтриване", "Грешни субтитри"):
         assert row.locator(f"td.actions button.icon-btn[title='{title}']").count() == 1, (
             f"expected the '{title}' flag button in the row"
@@ -689,6 +689,48 @@ def test_media_count_follows_live_search(page: Page):
     assert page.evaluate("window.__noReload") == 1, (
         "the live search reloaded the page instead of swapping #media-list"
     )
+
+
+# ---------------------------------------------------------------------------
+# Избор на субтитри (Бъг 38)
+# ---------------------------------------------------------------------------
+
+def test_subs_dialog_starts_without_subtitles(page: Page):
+    # Bug 38: CC opens the dialog with the film's subtitle choices. „Без субтитри"
+    # starts the film: the dialog closes and the film shows in the row above the
+    # list, without a reload. The server runs with MOVIETRACKER_NO_LAUNCH=1.
+    page.goto(BASE_URL)
+    # A started film: a new one would move to „Старт" in the shared dev database.
+    row = page.locator("#media-list tbody tr").filter(has=page.locator("td.status .status-started"))
+    if row.count() == 0:
+        pytest.skip("No started media in the list")
+    media_id = row.first.get_attribute("id").removeprefix("media-")
+    dialog = page.locator("#subs-dialog")
+    expect(dialog).not_to_be_visible()
+
+    page.evaluate("window.__noReload = 1")
+    cc = page.locator(f"#media-list tr#media-{media_id} button[title='Субтитри']")
+    # All six buttons fit in the cell of the functions.
+    cell = page.locator(f"#media-list tr#media-{media_id} td.actions").bounding_box()
+    box = cc.bounding_box()
+    assert box["x"] + box["width"] <= cell["x"] + cell["width"] + 0.5, "CC sticks out of its cell"
+
+    cc.click()
+    expect(dialog).to_be_visible()
+    dialog.locator("button", has_text="Затвори").click()
+    expect(dialog).not_to_be_visible()
+
+    cc.click()
+    expect(dialog).to_be_visible()
+    with page.expect_response(lambda r: r.url.endswith(f"/media/{media_id}/start")) as response:
+        dialog.locator("button.subs-option", has_text="Без субтитри").click()
+    assert response.value.ok
+    expect(dialog).not_to_be_visible()
+    expect(page.locator(LAST_STARTED)).to_have_attribute("data-media-id", media_id)
+    # The swapped rows still work: CC in the row above the list opens the dialog.
+    page.locator(LAST_STARTED).locator("button[title='Субтитри']").click()
+    expect(dialog).to_be_visible()
+    assert page.evaluate("window.__noReload") == 1, "the dialog reloaded the page"
 
 
 # ---------------------------------------------------------------------------

@@ -170,6 +170,7 @@ func main() {
 	r.GET("/tree", h.Tree)
 	r.GET("/media/:id/open-folder", h.OpenFolder)
 	r.POST("/media/:id/start", h.StartMedia)
+	r.GET("/media/:id/subs", h.SubsMenu)
 	r.POST("/media/:id/status", h.ChangeStatus)
 	r.POST("/media/random-new/start", h.RandomNew)
 	r.POST("/media/:id/for-dnd", h.SetForDnd)

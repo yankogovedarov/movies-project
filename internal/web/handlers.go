@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -21,6 +22,7 @@ import (
 	"github.com/yankogovedarov/movie-tracker/internal/db"
 	"github.com/yankogovedarov/movie-tracker/internal/scanner"
 	"github.com/yankogovedarov/movie-tracker/internal/tree"
+	"github.com/yankogovedarov/movie-tracker/internal/vlc"
 	"github.com/yankogovedarov/movie-tracker/templates"
 )
 
@@ -294,6 +296,13 @@ func (h *Handlers) writeMediaRows(c *gin.Context, m db.Medium, started bool) {
 		_ = templates.MediaRowOOB(row).Render(ctx, c.Writer)
 		return
 	}
+	if c.GetHeader("HX-Target") == templates.SubsMenuID {
+		// Bug 38: a start from the subtitles dialog. The main swap empties the
+		// menu, so both rows go out of band.
+		_ = templates.MediaRowOOB(row).Render(ctx, c.Writer)
+		_ = templates.LastStartedRowOOB(last).Render(ctx, c.Writer)
+		return
+	}
 	_ = templates.MediaRow(row).Render(ctx, c.Writer)
 	if started {
 		_ = templates.LastStartedRowOOB(last).Render(ctx, c.Writer)
@@ -525,10 +534,9 @@ func (h *Handlers) RandomNew(c *gin.Context) {
 
 	h.log().Info("random started", "id", chosen.ID, "file", chosen.Filename, "index", idx, "pool", len(candidates))
 
-	if h.VLCPath != "" {
-		fullPath := filepath.Join(h.DiskRoot, chosen.FolderRelativePath, chosen.Filename)
-		h.launch(h.VLCPath, fullPath)
-	}
+	// 🎲 has a "subs" field too, but it is the ⚠ filter: only the rule applies.
+	subs, _ := h.chosenSubs(chosen, "")
+	h.playMedia(chosen, subs)
 
 	if isHTMX(c) {
 		updated, err := q.GetMediaByID(ctx, chosen.ID)
@@ -619,6 +627,76 @@ func (h *Handlers) setFlag(c *gin.Context, update func(ctx context.Context, q *d
 	c.Redirect(http.StatusSeeOther, "/")
 }
 
+func (h *Handlers) mediaPath(m db.Medium) string {
+	return filepath.Join(h.DiskRoot, m.FolderRelativePath, m.Filename)
+}
+
+// findSubs returns the media's subtitle files. A folder that cannot be read must
+// not stop the media, so it is only logged.
+func (h *Handlers) findSubs(m db.Medium) []vlc.Sub {
+	subs, err := vlc.FindSubs(h.mediaPath(m))
+	if err != nil {
+		h.log().Warn("find subtitles failed", "id", m.ID, "err", err)
+	}
+	return subs
+}
+
+// chosenSubs turns the form field "subs" into a choice (Bug 38): empty applies
+// the automatic rule, templates.NoSubs means no subtitles, and anything else must be one
+// of the files found for the media, so a request cannot pass VLC any other path.
+func (h *Handlers) chosenSubs(m db.Medium, field string) (vlc.Choice, bool) {
+	if field == templates.NoSubs {
+		return vlc.Choice{None: true}, true
+	}
+	subs := h.findSubs(m)
+	if field == "" {
+		s, _ := vlc.PickSub(subs)
+		return vlc.Choice{File: s.Path}, true
+	}
+	i := slices.IndexFunc(subs, func(s vlc.Sub) bool { return s.Name == field })
+	if i < 0 {
+		return vlc.Choice{}, false
+	}
+	return vlc.Choice{File: subs[i].Path}, true
+}
+
+// playMedia opens the media in VLC with the chosen subtitles.
+func (h *Handlers) playMedia(m db.Medium, subs vlc.Choice) {
+	if h.VLCPath == "" {
+		return
+	}
+	h.log().Info("play media", "id", m.ID, "subs", subs.File, "no_subs", subs.None)
+	h.launch(h.VLCPath, vlc.Args(h.mediaPath(m), subs)...)
+}
+
+// SubsMenu renders the subtitle choices of a media for the dialog of the list
+// page (Bug 38). The folder is read only here, on demand: checking every media
+// while rendering the list would be slow on an external disk.
+func (h *Handlers) SubsMenu(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.Status(http.StatusNotFound)
+		return
+	}
+	ctx := c.Request.Context()
+	media, err := db.New(h.DB).GetMediaByID(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.Status(http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		h.log().Error("get media failed", "id", id, "err", err)
+		c.String(http.StatusInternalServerError, "db error: %v", err)
+		return
+	}
+	var names []string
+	for _, s := range h.findSubs(media) {
+		names = append(names, s.Name)
+	}
+	c.Header("Content-Type", "text/html; charset=utf-8")
+	_ = templates.SubsMenu(media, names).Render(ctx, c.Writer)
+}
+
 func (h *Handlers) StartMedia(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
@@ -640,6 +718,14 @@ func (h *Handlers) StartMedia(c *gin.Context) {
 		return
 	}
 
+	subs, ok := h.chosenSubs(media, c.PostForm("subs"))
+	if !ok {
+		// Checked before anything is recorded: nothing gets started.
+		h.log().Warn("unknown subtitles", "id", id, "subs", c.PostForm("subs"))
+		c.Status(http.StatusBadRequest)
+		return
+	}
+
 	_ = q.InsertStartEvent(ctx, id)
 
 	if media.CurrentStatus == "new" {
@@ -656,10 +742,7 @@ func (h *Handlers) StartMedia(c *gin.Context) {
 
 	h.log().Info("start media", "id", id, "file", media.Filename)
 
-	if h.VLCPath != "" {
-		fullPath := filepath.Join(h.DiskRoot, media.FolderRelativePath, media.Filename)
-		h.launch(h.VLCPath, fullPath)
-	}
+	h.playMedia(media, subs)
 
 	if isHTMX(c) {
 		updated, err := q.GetMediaByID(ctx, id)

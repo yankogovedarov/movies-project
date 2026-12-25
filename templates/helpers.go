@@ -14,6 +14,14 @@ import (
 // HX-Target header with it, so the value lives in one place.
 const LastStartedID = "last-started"
 
+// SubsMenuID is the id of the subtitles dialog's content (Bug 38). Like
+// LastStartedID, the handlers compare the HX-Target header with it.
+const SubsMenuID = "subs-menu"
+
+// NoSubs is the value of the form field "subs" that starts a media without
+// subtitles. ":" cannot be part of a Windows file name, so no file has it.
+const NoSubs = ":none"
+
 // LastStarted is what the row above the list shows (Bug 36): a media and its
 // place in the history of the recently started ones. Pos 0 is the newest start
 // and Count the number of media in the history. Pos -1 means the media is not

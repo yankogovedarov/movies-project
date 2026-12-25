@@ -53,6 +53,7 @@ func newRouter(t *testing.T, d *sql.DB) *gin.Engine {
 	r.POST("/media/:id/for-deletion", h.SetForDeletion)
 	r.POST("/media/:id/wrong-subs", h.SetWrongSubs)
 	r.GET("/last-started", h.LastStartedPage)
+	r.GET("/media/:id/subs", h.SubsMenu)
 	r.POST("/scan", h.Scan)
 	return r
 }
@@ -1087,7 +1088,9 @@ func newRouterWithHandlers(t *testing.T, h *web.Handlers) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
+	r.GET("/", h.Index)
 	r.GET("/media/:id/open-folder", h.OpenFolder)
+	r.GET("/media/:id/subs", h.SubsMenu)
 	r.POST("/media/:id/start", h.StartMedia)
 	r.POST("/media/random-new/start", h.RandomNew)
 	return r
@@ -2399,7 +2402,7 @@ func pagedRow(t *testing.T, w *httptest.ResponseRecorder) *goquery.Selection {
 func assertPager(t *testing.T, row *goquery.Selection, pos, count int) {
 	t.Helper()
 	require.True(t, row.Children().Last().Is("td.pager"), "the pager must be the last cell of the row")
-	assert.Equal(t, 5, row.Find("td.actions button.icon-btn").Length(), "td.actions keeps only ○ ▶ 👍 👎 ⚠")
+	assert.Equal(t, 6, row.Find("td.actions button.icon-btn").Length(), "td.actions keeps only ○ ▶ 👍 👎 ⚠ CC")
 	pager := row.Find("td.pager")
 	label := pager.Find("span.pager-pos")
 	if pos >= 0 {

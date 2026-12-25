@@ -149,7 +149,7 @@ templ mediaInfoCells(m db.MediaWithStats) {
 }
 
 // mediaActionsCell renders the row's functions: the status forms ○ ▶ and the
-// flags 👍 👎 ⚠.
+// flags 👍 👎 ⚠, then CC, which opens the subtitles dialog (Bug 38).
 templ mediaActionsCell(m db.MediaWithStats) {
 		<td class="actions">
 			<div class="actions-grid">
@@ -177,6 +177,7 @@ templ mediaActionsCell(m db.MediaWithStats) {
 				@flagButton(m.ID, "for-deletion", m.ForDeletion, "За изтриване", "👎")
 				// Bug 30: ⚠️ is U+26A0 + U+FE0F, so it renders as a colour emoji like 👍 👎.
 				@flagButton(m.ID, "wrong-subs", m.WrongSubs, "Грешни субтитри", "⚠️")
+				<button type="button" class="icon-btn subs-btn" title="Субтитри" hx-get={ "/media/" + strconv.FormatInt(m.ID, 10) + "/subs" } hx-target={ "#" + SubsMenuID } hx-swap="innerHTML">CC</button>
 			</div>
 		</td>
 }
@@ -196,6 +197,33 @@ templ flagButton(id int64, route string, raised int64, title string, icon string
 	>
 		<input type="hidden" name="value" value={ toggleFlag(raised) }/>
 		<button type="submit" class={ "icon-btn", "flag-" + route, templ.KV("filter-active", raised == 1) } title={ title }><span class="flag-icon">{ icon }</span></button>
+	</form>
+}
+
+// SubsMenu is the content of the subtitles dialog (Bug 38): a button for each
+// subtitle file and one for no subtitles. Each starts the media; the answer
+// empties the menu, which closes the dialog (see the script in ListPage).
+templ SubsMenu(m db.Medium, files []string) {
+	<p class="subs-title" title={ m.Filename }>{ m.Filename }</p>
+	if len(files) == 0 {
+		<p class="subs-empty">Няма файлове със субтитри до филма.</p>
+	}
+	for _, file := range files {
+		@subsOption(m.ID, file, file)
+	}
+	@subsOption(m.ID, NoSubs, "Без субтитри")
+}
+
+templ subsOption(id int64, value string, label string) {
+	<form
+		action={ templ.SafeURL("/media/" + strconv.FormatInt(id, 10) + "/start") }
+		method="POST"
+		hx-post={ "/media/" + strconv.FormatInt(id, 10) + "/start" }
+		hx-target={ "#" + SubsMenuID }
+		hx-swap="innerHTML"
+	>
+		<input type="hidden" name="subs" value={ value }/>
+		<button type="submit" class="subs-option" title={ label }>{ label }</button>
 	</form>
 }
 
@@ -224,6 +252,15 @@ templ ListPage(media []db.MediaWithStats, f Filters, folders []string, last *Las
 					var s = document.querySelector("select[name=folder]");
 					var rendered = s && s.querySelector("option[selected]");
 					if (rendered) { s.value = rendered.value; }
+				});
+				/* Bug 38: the CC button loads a media's subtitle choices into #subs-menu, and
+				   a start from there empties it: the dialog is open while it has content. */
+				document.addEventListener("htmx:afterSwap", function (e) {
+					if (e.detail.target.id !== "subs-menu") { return; }
+					var d = document.getElementById("subs-dialog");
+					var filled = !!e.detail.target.firstElementChild;
+					if (filled && !d.open) { d.showModal(); }
+					if (!filled && d.open) { d.close(); }
 				});
 			</script>
 			<style>
@@ -267,8 +304,8 @@ templ ListPage(media []db.MediaWithStats, f Filters, folders []string, last *Las
 				th.folder,   td.folder   { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 				th.size,     td.size     { width: 4.5rem; white-space: nowrap; }
 				th.status,   td.status   { width: 4rem; white-space: nowrap; }
-				/* Bug 30: room for the five row buttons ○ ▶ 👍 👎 ⚠ (1.35rem each, 0.1rem gaps). */
-				th.actions,  td.actions  { width: 7.8rem; white-space: nowrap; }
+				/* Bug 30, Bug 38: room for the six row buttons ○ ▶ 👍 👎 ⚠ CC (1.35rem each, 0.1rem gaps). */
+				th.actions,  td.actions  { width: 9.25rem; white-space: nowrap; }
 				form { display: inline; margin: 0; }
 				button.filename-link {
 					background: none; border: none; padding: 0;
@@ -365,6 +402,17 @@ templ ListPage(media []db.MediaWithStats, f Filters, folders []string, last *Las
 					border-color: var(--pico-primary); color: var(--pico-primary); font-weight: 600;
 				}
 				.flash { font-size: 0.8rem; color: var(--pico-primary); min-height: 1rem; margin: 0.2rem 0; }
+				/* Bug 38: the subtitles dialog. File names are long, so they are cut like in
+				   the list and shown whole on hover. */
+				#subs-dialog article { width: 100%; padding: 0.8rem 1rem; }
+				.subs-title, .subs-empty { font-size: 0.85rem; margin: 0 0 0.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+				.subs-title { font-weight: 600; }
+				button.subs-option, button.subs-close {
+					display: block; width: 100%; padding: 0.25rem 0.5rem; margin-bottom: 0.25rem;
+					font-size: 0.85rem; text-align: left;
+					overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+				}
+				button.subs-close { text-align: center; margin: 0.5rem 0 0; }
 			</style>
 		</head>
 		<body>
@@ -480,6 +528,14 @@ templ ListPage(media []db.MediaWithStats, f Filters, folders []string, last *Las
 					}
 				</div>
 			</main>
+			<dialog id="subs-dialog" aria-label="Субтитри">
+				<article>
+					<div id={ SubsMenuID }></div>
+					<form method="dialog">
+						<button type="submit" class="secondary subs-close">Затвори</button>
+					</form>
+				</article>
+			</dialog>
 		</body>
 	</html>
 }
